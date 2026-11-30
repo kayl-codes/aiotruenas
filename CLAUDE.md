@@ -63,8 +63,13 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   unknown fallback) — see PROMPT.md for the full list and rationale.
 - **Reconnect**: retry once after a 5s delay specifically on WebSocket handshake timeout (TrueNAS may
   briefly hold a connection slot open after a clean disconnect).
-- **Auth**: plain API-key login via `auth.login_with_api_key` (single `[api_key]` param, still
-  supported through TrueNAS 26 even though deprecated server-side). Full SCRAM-SHA-512 / channel
+- **Auth**: API-key login. With the optional `username` (owner of the key), `auth.login_ex` with
+  mechanism `API_KEY_PLAIN` (supported beyond TrueNAS 27; a failed login is a normal result with
+  `response_type` `AUTH_ERR`/`EXPIRED`/..., not a JSON-RPC error). Without it, the deprecated
+  `auth.login_with_api_key` (`[api_key]`, removal planned for TrueNAS 27/28), then `auth.me` to
+  learn the owner (`TrueNASClient.username`), so later reconnects use `auth.login_ex`; `ENOMETHOD`
+  on the legacy login raises `TrueNASAuthenticationError` asking for the username. Never log the
+  `login_ex` payload, it carries the key. Full SCRAM-SHA-512 / channel
   binding auth is explicitly **out of scope** for this step — a possible later addition, not required
   for TrueNAS 25.04+.
 

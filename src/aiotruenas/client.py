@@ -53,6 +53,26 @@ _CLOSED_BY_CLIENT = "connection closed by the client"
 _SET_OPTIONS = "core.set_options"
 _PRIVATE_METHODS_OPTION = {"private_methods": True}
 
+#: Deprecated in TrueNAS 26 and scheduled for removal; used only when the
+#: username is not known yet.
+_LOGIN_LEGACY = "auth.login_with_api_key"
+_LOGIN_EX = "auth.login_ex"
+_AUTH_ME = "auth.me"
+_WHAT_LOGIN = "login"
+_JSONRPC_METHOD_NOT_FOUND = -32601
+_ERRNAME_NO_METHOD = "ENOMETHOD"
+#: ``auth.login_ex`` answers a failed login with a normal result whose
+#: ``response_type`` says why, not with a JSON-RPC error.
+_LOGIN_EX_SUCCESS = "SUCCESS"
+_LOGIN_EX_REDIRECT = "REDIRECT"
+_LOGIN_EX_AUTH_FAILURES = {
+    "AUTH_ERR": "TrueNAS rejected the API key or the username",
+    "EXPIRED": "the TrueNAS API key has expired",
+    "OTP_REQUIRED": (
+        "TrueNAS asks for a one-time password, which an API key login cannot provide"
+    ),
+}
+
 
 class _SubscriptionTerminator:
     """Sentinel used to signal teardown/unsubscribe on subscription queues."""
@@ -75,6 +95,36 @@ def _normalize_params(params: list | dict | None) -> list | dict:
     return params if isinstance(params, list) else [params]
 
 
+def _is_method_not_found(error: TrueNASCallError) -> bool:
+    """Whether TrueNAS answered that the called method does not exist."""
+    return (
+        error.errname == _ERRNAME_NO_METHOD or error.code == _JSONRPC_METHOD_NOT_FOUND
+    )
+
+
+def _check_login_ex_result(result: Any) -> None:
+    """Raise unless ``result`` is a successful ``auth.login_ex`` answer."""
+    response_type = result.get("response_type") if isinstance(result, dict) else None
+    if not isinstance(response_type, str):
+        raise TrueNASMalformedResponseError(
+            f"response for {_LOGIN_EX!r} has no response_type"
+        )
+    if response_type == _LOGIN_EX_SUCCESS:
+        return
+    if (message := _LOGIN_EX_AUTH_FAILURES.get(response_type)) is not None:
+        raise TrueNASAuthenticationError(message)
+    if response_type == _LOGIN_EX_REDIRECT:
+        # Only on HA (dual-controller) systems: the standby controller sends
+        # the client to the active one.
+        raise TrueNASConnectionError(
+            "TrueNAS redirected the login to another controller "
+            f"({result.get('urls')!r}); connect to the active controller"
+        )
+    raise TrueNASMalformedResponseError(
+        f"unexpected response_type {response_type!r} from {_LOGIN_EX!r}"
+    )
+
+
 class TrueNASClient:
     """A connection to a single TrueNAS instance's JSON-RPC 2.0 WebSocket API."""
 
@@ -92,12 +142,19 @@ class TrueNASClient:
         use_tls: bool = True,
         port: int | None = None,
         query_timeout: float = DEFAULT_QUERY_TIMEOUT,
+        username: str | None = None,
     ) -> None:
         """Initialize the client (no I/O happens until :meth:`connect`).
 
         ``host`` must be a bare hostname or IP address, without scheme or
         path (e.g. ``"truenas.local"``), to avoid building a malformed
         WebSocket URL.
+
+        ``username`` is the TrueNAS user that owns ``api_key``. With it, the
+        login uses ``auth.login_ex`` (mechanism ``API_KEY_PLAIN``), which
+        TrueNAS keeps supporting. Without it (``None`` or empty), the client
+        logs in with the deprecated ``auth.login_with_api_key`` and then asks
+        ``auth.me`` for the key's owner; see :attr:`username`.
         """
         if "://" in host or "/" in host:
             raise ValueError(
@@ -107,6 +164,7 @@ class TrueNASClient:
 
         self._host = host
         self._api_key = api_key
+        self._username = username or None
         self._verify_ssl = verify_ssl
         self._use_tls = use_tls
         self._query_timeout = query_timeout
@@ -141,6 +199,17 @@ class TrueNASClient:
     def connected(self) -> bool:
         """Whether a WebSocket connection is currently established and logged in."""
         return self._ws is not None
+
+    @property
+    def username(self) -> str | None:
+        """The TrueNAS user that owns the API key, if known.
+
+        The ``username`` passed to the client, or the owner that ``auth.me``
+        reported after a login without one (``None`` until then, or if that
+        lookup failed). Once known, every later :meth:`connect` logs in with
+        ``auth.login_ex``, so callers can store it and pass it next time.
+        """
+        return self._username
 
     def _next_id(self) -> int:
         rpc_id = self._next_id_value
@@ -247,15 +316,75 @@ class TrueNASClient:
             raise TrueNASConnectionClosedError(str(exc), phase="login") from exc
 
     async def _login(self, ws: ClientConnection) -> None:
-        response = await self._request_before_reader(
-            ws, "auth.login_with_api_key", [self._api_key], what="login"
-        )
+        """Log in on ``ws``: ``auth.login_ex`` if the username is known.
 
+        Otherwise log in the legacy way and learn the username from
+        ``auth.me``, so later logins of this client use ``auth.login_ex``.
+        """
+        if self._username is not None:
+            await self._login_ex(ws, self._username)
+            return
+        await self._login_legacy(ws)
+        self._username = await self._fetch_key_owner(ws)
+
+    async def _login_ex(self, ws: ClientConnection, username: str) -> None:
+        # Never log this payload: it carries the API key. The key comes first:
+        # websockets' DEBUG frame log shows a frame's first 48 and last 24
+        # characters, which then hold the envelope head and the mechanism.
+        login_data = {
+            "api_key": self._api_key,
+            "username": username,
+            "mechanism": "API_KEY_PLAIN",
+        }
+        response = await self._request_before_reader(
+            ws, _LOGIN_EX, [login_data], what=_WHAT_LOGIN
+        )
         if response.get(_KEY_ERROR):
             raise build_call_error(response[_KEY_ERROR])
+        _check_login_ex_result(response.get(_KEY_RESULT))
+
+    async def _login_legacy(self, ws: ClientConnection) -> None:
+        response = await self._request_before_reader(
+            ws, _LOGIN_LEGACY, [self._api_key], what=_WHAT_LOGIN
+        )
+        if response.get(_KEY_ERROR):
+            error = build_call_error(response[_KEY_ERROR])
+            if _is_method_not_found(error):
+                raise TrueNASAuthenticationError(
+                    f"this TrueNAS version no longer offers {_LOGIN_LEGACY!r}; "
+                    "pass the username that owns the API key to log in "
+                    f"with {_LOGIN_EX!r}"
+                ) from error
+            raise error
 
         if response.get(_KEY_RESULT) is not True:
             raise TrueNASAuthenticationError("TrueNAS rejected the API key")
+
+    async def _fetch_key_owner(self, ws: ClientConnection) -> str | None:
+        """Return the owner of the API key ``ws`` is logged in with, if known.
+
+        An error reply or an answer without ``pw_name`` leaves the username
+        unknown (logged at DEBUG): the login itself succeeded. A timeout or a
+        lost connection raises like the login does.
+        """
+        response = await self._request_before_reader(ws, _AUTH_ME, [], what=_AUTH_ME)
+        if response.get(_KEY_ERROR):
+            reason = str(build_call_error(response[_KEY_ERROR]))
+        else:
+            result = response.get(_KEY_RESULT)
+            owner = result.get("pw_name") if isinstance(result, dict) else None
+            if isinstance(owner, str) and owner:
+                return owner
+            reason = "the reply has no pw_name"
+        _LOGGER.debug(
+            "TrueNAS %s: could not determine the API key's owner via %s (%s); "
+            "the next login uses %s again",
+            self._host,
+            _AUTH_ME,
+            reason,
+            _LOGIN_LEGACY,
+        )
+        return None
 
     async def _send_private_methods_option(self, ws: ClientConnection) -> None:
         """Re-enable private methods on ``ws`` right after its login."""

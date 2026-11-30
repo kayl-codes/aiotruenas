@@ -1,7 +1,8 @@
 """A minimal fake TrueNAS JSON-RPC 2.0 WebSocket server for tests.
 
 Not a protocol-accurate TrueNAS reimplementation -- just enough surface
-(``auth.login_with_api_key``, ``core.get_jobs``, and table-driven canned
+(``auth.login_with_api_key``, ``auth.login_ex``, ``auth.me``,
+``core.get_jobs``, and table-driven canned
 responses for arbitrary methods) to drive :class:`aiotruenas.TrueNASClient`
 through its success and failure paths without a real TrueNAS instance.
 """
@@ -25,6 +26,11 @@ NO_RESULT = object()
 _JSONRPC_VERSION = "2.0"
 _KEY_ERROR = "error"
 _KEY_RESULT = "result"
+_LOGIN_LEGACY = "auth.login_with_api_key"
+_LOGIN_EX = "auth.login_ex"
+_AUTH_ME = "auth.me"
+#: As TrueNAS 25.10.8 answers an unknown method: no ``data``, so no errname.
+_METHOD_NOT_FOUND_ERROR = {"code": -32601, "message": "Method does not exist"}
 
 
 def _envelope(rpc_id: Any, **fields: Any) -> str:
@@ -45,6 +51,17 @@ class RawEnvelope:
 @dataclass
 class FakeTrueNASServer:
     valid_api_key: str = "1-valid-key"
+    #: The user that owns ``valid_api_key``: ``auth.login_ex`` checks it and
+    #: ``auth.me`` reports it.
+    api_key_owner: str = "admin"
+    #: Answer ``auth.login_with_api_key`` with JSON-RPC -32601 "Method does
+    #: not exist" (no data), as a TrueNAS release that removed it would.
+    legacy_login_removed: bool = False
+    #: Force this ``response_type`` for an otherwise valid ``auth.login_ex``
+    #: (e.g. ``"EXPIRED"``).
+    login_ex_response_type: str | None = None
+    #: The ``login_data`` of every ``auth.login_ex`` request, in order.
+    login_ex_data: list[Any] = field(default_factory=list, init=False)
     responses: dict[str, Any | Callable[[list], Any]] = field(default_factory=dict)
     job_states: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     drop_response_for: set[str] = field(default_factory=set)
@@ -167,8 +184,8 @@ class FakeTrueNASServer:
         self.request_seen[method].set()
         self.requests.append(method)
 
-        if method == "auth.login_with_api_key":
-            await self._handle_login(ws, rpc_id, params)
+        if method in (_LOGIN_LEGACY, _LOGIN_EX):
+            await self._handle_login(ws, rpc_id, method, params)
             return
         if method == "core.subscribe":
             await self._handle_subscribe(ws, rpc_id, params)
@@ -186,20 +203,63 @@ class FakeTrueNASServer:
         if method == "core.get_jobs" and method not in self.responses:
             await self._handle_get_jobs(ws, rpc_id, params)
             return
+        if method == _AUTH_ME and method not in self.responses:
+            result = {"pw_name": self.api_key_owner, "pw_uid": 950}
+            await ws.send(_envelope(rpc_id, **{_KEY_RESULT: result}))
+            return
 
         await self._handle_generic(ws, rpc_id, method, params)
 
     async def _handle_login(
-        self, ws: ServerConnection, rpc_id: Any, params: list
+        self, ws: ServerConnection, rpc_id: Any, method: str, params: list
     ) -> None:
         if self.close_before_login_response:
             await ws.close()
             return
         if self.hang_login:
             return
+        if method == _LOGIN_EX:
+            await ws.send(_envelope(rpc_id, **self._login_ex_reply(params)))
+            return
+        if self.legacy_login_removed:
+            await ws.send(_envelope(rpc_id, **{_KEY_ERROR: _METHOD_NOT_FOUND_ERROR}))
+            return
         key = params[0] if params else None
         result = key == self.valid_api_key
         await ws.send(_envelope(rpc_id, **{_KEY_RESULT: result}))
+
+    def _login_ex_reply(self, params: list) -> dict[str, Any]:
+        """Mimic TrueNAS 25.10's ``auth.login_ex`` for ``API_KEY_PLAIN``."""
+        login_data = params[0] if params else {}
+        self.login_ex_data.append(login_data)
+        if "username" not in login_data:
+            error = {
+                "code": -32602,
+                "message": "Invalid params",
+                "data": {
+                    "error": 22,
+                    "errname": "EINVAL",
+                    "reason": "login_data.API_KEY_PLAIN.username: Field required",
+                },
+            }
+            return {_KEY_ERROR: error}
+        valid = (
+            login_data.get("mechanism") == "API_KEY_PLAIN"
+            and login_data.get("api_key") == self.valid_api_key
+            and login_data["username"] == self.api_key_owner
+        )
+        if not valid:
+            return {_KEY_RESULT: {"response_type": "AUTH_ERR"}}
+        response_type = self.login_ex_response_type or "SUCCESS"
+        result: dict[str, Any] = {"response_type": response_type}
+        if response_type == "REDIRECT":
+            result["urls"] = ["wss://10.0.0.2/api/current"]
+        if response_type == "SUCCESS":
+            result |= {
+                "authenticator": "LEVEL_1",
+                "user_info": {"pw_name": self.api_key_owner},
+            }
+        return {_KEY_RESULT: result}
 
     async def _handle_subscribe(
         self, ws: ServerConnection, rpc_id: Any, params: list
@@ -238,12 +298,7 @@ class FakeTrueNASServer:
         self, ws: ServerConnection, rpc_id: Any, method: str, params: list
     ) -> None:
         if method not in self.responses:
-            error = {
-                "code": -32601,
-                "message": "Method does not exist",
-                "data": {"error": 601, "errname": "ENOMETHOD", "reason": None},
-            }
-            await ws.send(_envelope(rpc_id, **{_KEY_ERROR: error}))
+            await ws.send(_envelope(rpc_id, **{_KEY_ERROR: _METHOD_NOT_FOUND_ERROR}))
             return
 
         entry = self.responses[method]
