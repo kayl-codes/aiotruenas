@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import ssl
@@ -102,7 +103,35 @@ def _normalize_params(params: list | dict | None) -> list | dict:
 #: 24 characters. Padding the params of a secret request with at least
 #: ``MAX_LOG_SIZE`` whitespace characters on each side keeps every character
 #: of them out of the log, whatever the key's length or the order of the fields.
+#:
+#: The padding only works for log sizes in a range. With 0 (or less) websockets
+#: slices ``data[-0:]``, which is the whole frame. The padding stops growing at
+#: ``_SECRET_FRAME_MAX_PADDING`` (an environment variable must not decide how
+#: much memory a login frame takes), and the logged head reaches the key once
+#: ``2 * cut`` exceeds that padding, measured at about 49,000 on websockets
+#: 17.2. The range 1 to ``_SECRET_FRAME_MAX_PADDING`` is inside that with
+#: margin; outside it ``_warn_unsafe_frame_log`` says so, once.
 _SECRET_FRAME_MIN_PADDING = 64
+_SECRET_FRAME_MAX_PADDING = 1 << 15
+_MIN_SAFE_LOG_SIZE = 1
+
+
+def _frame_log_is_safe() -> bool:
+    """Whether padding keeps the key out of websockets' current DEBUG frame log."""
+    return _MIN_SAFE_LOG_SIZE <= Frame.MAX_LOG_SIZE <= _SECRET_FRAME_MAX_PADDING
+
+
+@functools.cache
+def _warn_unsafe_frame_log(log_size: int) -> None:
+    """Warn once per log size that DEBUG logging of ``websockets`` can show the key."""
+    _LOGGER.warning(
+        "WEBSOCKETS_MAX_LOG_SIZE is %d: with DEBUG logging for 'websockets' "
+        "the login frame, API key included, can appear in the log. Use a value "
+        "from %d to %d, or leave that logger above DEBUG.",
+        log_size,
+        _MIN_SAFE_LOG_SIZE,
+        _SECRET_FRAME_MAX_PADDING,
+    )
 
 
 def _secret_frame(rpc_id: int, method: str, params: list) -> str:
@@ -116,7 +145,10 @@ def _secret_frame(rpc_id: int, method: str, params: list) -> str:
         raise TypeError("the params of a secret frame must be a list")
     head = json.dumps({"jsonrpc": _JSONRPC_VERSION, "id": rpc_id, "method": method})
     items = json.dumps(params)[1:-1]
-    pad = " " * max(_SECRET_FRAME_MIN_PADDING, Frame.MAX_LOG_SIZE)
+    size = min(
+        max(_SECRET_FRAME_MIN_PADDING, Frame.MAX_LOG_SIZE), _SECRET_FRAME_MAX_PADDING
+    )
+    pad = " " * size
     return f'{head[:-1]}, "params": [{pad}{items}{pad}]}}'
 
 
@@ -333,6 +365,8 @@ class TrueNASClient:
         """
         rpc_id = self._next_id()
         if secret:
+            if not _frame_log_is_safe():
+                _warn_unsafe_frame_log(Frame.MAX_LOG_SIZE)
             frame = _secret_frame(rpc_id, method, params)
         else:
             frame = json.dumps(
@@ -843,6 +877,10 @@ class TrueNASClient:
         ``params`` that cannot be serialized to JSON raise the error from
         :func:`json.dumps` (e.g. ``TypeError``, ``ValueError``) before anything
         is sent; the connection stays usable.
+
+        ``params`` go out as they are, so websockets' DEBUG frame log shows
+        their first and last characters. Only the login of :meth:`connect` is
+        padded to keep the API key out of that log; do not pass secrets here.
         """
         result, _ = await self._call_on_connection(method, params, call_timeout=timeout)
         return await self._wait_for_job(result) if job else result

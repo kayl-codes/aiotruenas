@@ -30,7 +30,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   the last 24 characters of each text frame, which exposed the last characters of the key on
   the `auth.login_with_api_key` frame. Both login requests now pad their params with whitespace,
   which is insignificant in JSON, so no character of the key falls into the logged head or tail,
-  whatever the key's length.
+  whatever the key's length. The padding follows `WEBSOCKETS_MAX_LOG_SIZE` but stops at 32768
+  characters. With a value of 0 or less, or above 32768, the padding cannot (reliably) hide
+  the key, so the login logs one warning (without the key) that `websockets` DEBUG logging may
+  show it.
 
 ## [1.9.0] - 2026-11-03
 

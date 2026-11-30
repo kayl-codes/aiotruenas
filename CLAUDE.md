@@ -71,7 +71,8 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   on the legacy login raises `TrueNASAuthenticationError` asking for the username. Never log a
   login payload, it carries the key. Both login requests go out as `_secret_frame`s (params padded
   with whitespace), because websockets' DEBUG frame log shows each frame's first 48 and last 24
-  characters. Full SCRAM-SHA-512 / channel
+  characters. That only works for `WEBSOCKETS_MAX_LOG_SIZE` from 1 to 32768; outside it the login
+  logs one warning. Full SCRAM-SHA-512 / channel
   binding auth is explicitly **out of scope** for this step — a possible later addition, not required
   for TrueNAS 25.04+.
 
