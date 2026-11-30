@@ -94,11 +94,13 @@ async def test_login_with_username_uses_login_ex() -> None:
 )
 @pytest.mark.parametrize("username", [OWNER, None], ids=["login_ex", "legacy"])
 async def test_login_does_not_leak_the_key_into_debug_logs(
-    caplog, key: str, username: str | None
+    monkeypatch, caplog, key: str, username: str | None
 ) -> None:
     """websockets logs each frame's head and tail at DEBUG: neither may
     carry any part of the API key, on either login path and for any key length.
     """
+    # The default size, whatever WEBSOCKETS_MAX_LOG_SIZE says in this process.
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", 75)
     async with FakeTrueNASServer(valid_api_key=key, api_key_owner=OWNER) as server:
         client = TrueNASClient(
             server.host, key, use_tls=False, port=server.port, username=username
@@ -132,18 +134,6 @@ def test_secret_frame_is_valid_json_with_the_params_intact(params: list) -> None
         "method": "auth.login_with_api_key",
         "params": params,
     }
-
-
-def test_secret_frame_keeps_the_params_out_of_the_logged_head_and_tail() -> None:
-    """Mirror of what websockets logs: a frame's first 2 * cut and last cut
-    characters, with cut = MAX_LOG_SIZE // 3 - 1 (48 and 24 by default).
-    """
-    key = RARE_KEY_CHARS * 3
-    frame = _secret_frame(1, "auth.login_with_api_key", [key])
-    cut = Frame.MAX_LOG_SIZE // 3 - 1
-    logged = frame[: 2 * cut] + frame[-cut:]
-    assert not _key_chars_in(key, [logged])
-    assert key in frame
 
 
 def test_secret_frame_rejects_params_that_are_not_a_list() -> None:
