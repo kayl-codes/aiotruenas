@@ -106,19 +106,19 @@ def _normalize_params(params: list | dict | None) -> list | dict:
 #:
 #: The padding only works for log sizes in a range. With 0 (or less) websockets
 #: slices ``data[-0:]``, which is the whole frame. The padding stops growing at
-#: ``_SECRET_FRAME_MAX_PADDING`` (an environment variable must not decide how
+#: ``_FRAME_PADDING_CAP`` (an environment variable must not decide how
 #: much memory a login frame takes), and the logged head reaches the key once
 #: ``2 * cut`` exceeds that padding, measured at about 49,000 on websockets
-#: 17.2. The range 1 to ``_SECRET_FRAME_MAX_PADDING`` is inside that with
+#: 17.2. The range 1 to ``_FRAME_PADDING_CAP`` is inside that with
 #: margin; outside it ``_warn_unsafe_frame_log`` says so, once.
-_SECRET_FRAME_MIN_PADDING = 64
-_SECRET_FRAME_MAX_PADDING = 1 << 15
+_FRAME_PADDING_MIN = 64
+_FRAME_PADDING_CAP = 1 << 15
 _MIN_SAFE_LOG_SIZE = 1
 
 
 def _frame_log_is_safe() -> bool:
     """Whether padding keeps the key out of websockets' current DEBUG frame log."""
-    return _MIN_SAFE_LOG_SIZE <= Frame.MAX_LOG_SIZE <= _SECRET_FRAME_MAX_PADDING
+    return _MIN_SAFE_LOG_SIZE <= Frame.MAX_LOG_SIZE <= _FRAME_PADDING_CAP
 
 
 @functools.cache
@@ -130,7 +130,7 @@ def _warn_unsafe_frame_log(log_size: int) -> None:
         "from %d to %d, or leave that logger above DEBUG.",
         log_size,
         _MIN_SAFE_LOG_SIZE,
-        _SECRET_FRAME_MAX_PADDING,
+        _FRAME_PADDING_CAP,
     )
 
 
@@ -145,9 +145,7 @@ def _secret_frame(rpc_id: int, method: str, params: list) -> str:
         raise TypeError("the params of a secret frame must be a list")
     head = json.dumps({"jsonrpc": _JSONRPC_VERSION, "id": rpc_id, "method": method})
     items = json.dumps(params)[1:-1]
-    size = min(
-        max(_SECRET_FRAME_MIN_PADDING, Frame.MAX_LOG_SIZE), _SECRET_FRAME_MAX_PADDING
-    )
+    size = min(max(_FRAME_PADDING_MIN, Frame.MAX_LOG_SIZE), _FRAME_PADDING_CAP)
     pad = " " * size
     return f'{head[:-1]}, "params": [{pad}{items}{pad}]}}'
 
