@@ -79,7 +79,7 @@ async def test_login_ex_does_not_leak_the_key_into_debug_logs(caplog) -> None:
     """websockets logs each frame's head and tail at DEBUG: neither may
     carry any part of a realistic (64+ character) API key.
     """
-    long_key = "7-" + "k" * 30 + "Z" * 32
+    long_key = "7-" + "Zq9Kx4" * 11
     async with FakeTrueNASServer(valid_api_key=long_key, api_key_owner=OWNER) as server:
         client = TrueNASClient(
             server.host, long_key, use_tls=False, port=server.port, username=OWNER
@@ -91,7 +91,9 @@ async def test_login_ex_does_not_leak_the_key_into_debug_logs(caplog) -> None:
     messages = [r.getMessage() for r in caplog.records]
     # The login frame was logged (its tail is the mechanism, not the key).
     assert any('"API_KEY_PLAIN"}]}' in m for m in messages)
-    assert not [m for m in messages if "kkkk" in m or "ZZZZ" in m]
+    # No 5-character window of the key (prefix and tail included) was logged.
+    windows = {long_key[i : i + 5] for i in range(len(long_key) - 4)}
+    assert not [w for w in windows if any(w in m for m in messages)]
 
 
 async def test_login_without_username_learns_it_from_auth_me() -> None:
