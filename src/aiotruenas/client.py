@@ -613,6 +613,14 @@ class TrueNASClient:
         for callers (e.g. discovery probing) that intentionally attempt many
         expected-to-fail insecure connections.
 
+        With a ``username``, the login is ``auth.login_ex``. Without one, it
+        is the legacy ``auth.login_with_api_key`` followed by one ``auth.me``
+        call that learns :attr:`username`. An ``auth.me`` error or a reply
+        without ``pw_name`` is tolerated: the login still counts, the username
+        stays ``None`` (reason logged at DEBUG) and the next connect uses the
+        legacy login again. A timeout or a lost connection during ``auth.me``
+        fails ``connect()``.
+
         After :meth:`enable_private_methods`, every connect re-sends that
         option right after the login (see there for its failure handling).
         """
