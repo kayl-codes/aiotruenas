@@ -14,6 +14,7 @@ import pytest
 import trustme
 from fake_server import NO_RESULT, FakeTrueNASServer, RawEnvelope
 from websockets.asyncio.client import ClientConnection
+from websockets.frames import Frame
 from websockets.protocol import State
 
 from aiotruenas import (
@@ -28,6 +29,7 @@ from aiotruenas import (
     TrueNASHandshakeTimeoutError,
     TrueNASMalformedResponseError,
 )
+from aiotruenas.client import _secret_frame
 
 API_KEY = "1-valid-key"
 OWNER = "ha-reader"
@@ -75,25 +77,67 @@ async def test_login_with_username_uses_login_ex() -> None:
             await client.close()
 
 
-async def test_login_ex_does_not_leak_the_key_into_debug_logs(caplog) -> None:
+@pytest.mark.parametrize(
+    "key", ["7-" + "Zq9Kx4" * 11, "7-Zq9Kx4"], ids=["long", "short"]
+)
+@pytest.mark.parametrize("username", [OWNER, None], ids=["login_ex", "legacy"])
+async def test_login_does_not_leak_the_key_into_debug_logs(
+    caplog, key: str, username: str | None
+) -> None:
     """websockets logs each frame's head and tail at DEBUG: neither may
-    carry any part of a realistic (64+ character) API key.
+    carry any part of the API key, on either login path and for any key length.
     """
-    long_key = "7-" + "Zq9Kx4" * 11
-    async with FakeTrueNASServer(valid_api_key=long_key, api_key_owner=OWNER) as server:
+    async with FakeTrueNASServer(valid_api_key=key, api_key_owner=OWNER) as server:
         client = TrueNASClient(
-            server.host, long_key, use_tls=False, port=server.port, username=OWNER
+            server.host, key, use_tls=False, port=server.port, username=username
         )
         with caplog.at_level(logging.DEBUG):
             await client.connect()
             await client.close()
 
     messages = [r.getMessage() for r in caplog.records]
-    # The login frame was logged (its tail is the mechanism, not the key).
-    assert any('"API_KEY_PLAIN"}]}' in m for m in messages)
+    # The login frame was logged (so the check below can fail).
+    sent = [
+        m for m in messages if m.startswith("> TEXT") and '"method": "auth.log' in m
+    ]
+    assert sent
+    # ... and it was padded: the elided tail is whitespace, not params.
+    assert all(" " * 20 in m for m in sent)
     # No 5-character window of the key (prefix and tail included) was logged.
-    windows = {long_key[i : i + 5] for i in range(len(long_key) - 4)}
+    windows = {key[i : i + 5] for i in range(len(key) - 4)}
     assert not [w for w in windows if any(w in m for m in messages)]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [[], ["k"], ["k", {"a": 1}], ['a"b\\c-ü€']],
+    ids=["empty", "one", "several", "escapes"],
+)
+def test_secret_frame_is_valid_json_with_the_params_intact(params: list) -> None:
+    frame = _secret_frame(7, "auth.login_with_api_key", params)
+    assert json.loads(frame) == {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "auth.login_with_api_key",
+        "params": params,
+    }
+
+
+def test_secret_frame_keeps_the_params_out_of_the_logged_head_and_tail() -> None:
+    """Mirror of what websockets logs: a frame's first 2 * cut and last cut
+    characters, with cut = MAX_LOG_SIZE // 3 - 1 (48 and 24 by default).
+    """
+    key = "SECRETKEY-1234567890"
+    frame = _secret_frame(1, "auth.login_with_api_key", [key])
+    cut = Frame.MAX_LOG_SIZE // 3 - 1
+    logged = frame[: 2 * cut] + frame[-cut:]
+    assert not [i for i in range(len(key) - 4) if key[i : i + 5] in logged]
+    assert key in frame
+
+
+def test_secret_frame_rejects_params_that_are_not_a_list() -> None:
+    with pytest.raises(TypeError):
+        _secret_frame(1, "m", {"a": 1})  # type: ignore[arg-type]
 
 
 async def test_login_without_username_learns_it_from_auth_me() -> None:
@@ -194,7 +238,7 @@ async def test_login_ex_unexpected_result_is_never_success(result: object) -> No
 def _answer_requests_with(client: TrueNASClient, reply: dict) -> None:
     """Answer every request ``connect()`` sends before its reader with ``reply``."""
 
-    async def fake_request(ws, method, params, *, what):
+    async def fake_request(ws, method, params, *, what, secret=False):
         return {"jsonrpc": "2.0", "id": 1, **reply}
 
     client._request_before_reader = fake_request  # type: ignore[method-assign]

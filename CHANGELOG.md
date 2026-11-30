@@ -24,6 +24,14 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   username raises `TrueNASAuthenticationError` that asks for the username, so callers can start a
   reauthentication that collects it.
 
+### Fixed
+
+- The API key no longer appears in websockets' DEBUG frame log. That log shows the first 48 and
+  the last 24 characters of each text frame, which exposed the last characters of the key on
+  the `auth.login_with_api_key` frame. Both login requests now pad their params with whitespace,
+  which is insignificant in JSON, so no character of the key falls into the logged head or tail,
+  whatever the key's length.
+
 ## [1.9.0] - 2026-11-03
 
 ### Added

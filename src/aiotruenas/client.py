@@ -12,6 +12,7 @@ from typing import Any, Self
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
+from websockets.frames import Frame
 from websockets.protocol import State
 
 from ._errors import build_call_error, classify_connect_exception
@@ -93,6 +94,30 @@ def _normalize_params(params: list | dict | None) -> list | dict:
     if params is None:
         return []
     return params if isinstance(params, list) else [params]
+
+
+#: websockets' DEBUG frame log shows only the head and the tail of a longer
+#: text frame: by default (``Frame.MAX_LOG_SIZE`` 75, settable through the
+#: ``WEBSOCKETS_MAX_LOG_SIZE`` environment variable) the first 48 and the last
+#: 24 characters. Padding the params of a secret request with at least
+#: ``MAX_LOG_SIZE`` whitespace characters on each side keeps every character
+#: of them out of the log, whatever the key's length or the order of the fields.
+_SECRET_FRAME_MIN_PADDING = 64
+
+
+def _secret_frame(rpc_id: int, method: str, params: list) -> str:
+    """Serialize a request whose params carry the API key.
+
+    The params array is padded with whitespace (insignificant in JSON), so
+    neither the head nor the tail that websockets logs at DEBUG can hold a
+    character of the key. Never log the result.
+    """
+    if not isinstance(params, list):
+        raise TypeError("the params of a secret frame must be a list")
+    head = json.dumps({"jsonrpc": _JSONRPC_VERSION, "id": rpc_id, "method": method})
+    items = json.dumps(params)[1:-1]
+    pad = " " * max(_SECRET_FRAME_MIN_PADDING, Frame.MAX_LOG_SIZE)
+    return f'{head[:-1]}, "params": [{pad}{items}{pad}]}}'
 
 
 def _is_method_not_found(error: TrueNASCallError) -> bool:
@@ -290,22 +315,36 @@ class TrueNASClient:
                 return candidate
 
     async def _request_before_reader(
-        self, ws: ClientConnection, method: str, params: list, *, what: str
+        self,
+        ws: ClientConnection,
+        method: str,
+        params: list,
+        *,
+        what: str,
+        secret: bool = False,
     ) -> dict[str, Any]:
         """Send one request on ``ws`` and wait for its raw reply.
 
         Only for ``connect()``, before the reader of ``ws`` runs: nothing
         routes replies yet, and a lost connection counts as lost at login.
+        ``secret=True`` is for a request whose params carry the API key: its
+        frame is padded so that websockets' DEBUG frame log cannot show any
+        part of the params (see :func:`_secret_frame`).
         """
         rpc_id = self._next_id()
-        payload = {
-            "jsonrpc": _JSONRPC_VERSION,
-            "id": rpc_id,
-            "method": method,
-            "params": params,
-        }
+        if secret:
+            frame = _secret_frame(rpc_id, method, params)
+        else:
+            frame = json.dumps(
+                {
+                    "jsonrpc": _JSONRPC_VERSION,
+                    "id": rpc_id,
+                    "method": method,
+                    "params": params,
+                }
+            )
         try:
-            await ws.send(json.dumps(payload))
+            await ws.send(frame)
             async with asyncio.timeout(self._query_timeout):
                 return await self._await_response(ws, rpc_id)
         except TimeoutError as exc:
@@ -328,16 +367,15 @@ class TrueNASClient:
         self._username = await self._fetch_key_owner(ws)
 
     async def _login_ex(self, ws: ClientConnection, username: str) -> None:
-        # Never log this payload: it carries the API key. The key comes first:
-        # websockets' DEBUG frame log shows a frame's first 48 and last 24
-        # characters, which then hold the envelope head and the mechanism.
+        # Never log this payload: it carries the API key. The secret frame
+        # keeps it out of websockets' DEBUG frame log (see _secret_frame).
         login_data = {
             "api_key": self._api_key,
             "username": username,
             "mechanism": "API_KEY_PLAIN",
         }
         response = await self._request_before_reader(
-            ws, _LOGIN_EX, [login_data], what=_WHAT_LOGIN
+            ws, _LOGIN_EX, [login_data], what=_WHAT_LOGIN, secret=True
         )
         if response.get(_KEY_ERROR):
             raise build_call_error(response[_KEY_ERROR])
@@ -345,7 +383,7 @@ class TrueNASClient:
 
     async def _login_legacy(self, ws: ClientConnection) -> None:
         response = await self._request_before_reader(
-            ws, _LOGIN_LEGACY, [self._api_key], what=_WHAT_LOGIN
+            ws, _LOGIN_LEGACY, [self._api_key], what=_WHAT_LOGIN, secret=True
         )
         if response.get(_KEY_ERROR):
             error = build_call_error(response[_KEY_ERROR])

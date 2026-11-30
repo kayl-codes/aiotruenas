@@ -68,8 +68,10 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   `response_type` `AUTH_ERR`/`EXPIRED`/..., not a JSON-RPC error). Without it, the deprecated
   `auth.login_with_api_key` (`[api_key]`, removal planned for TrueNAS 27/28), then `auth.me` to
   learn the owner (`TrueNASClient.username`), so later reconnects use `auth.login_ex`; `ENOMETHOD`
-  on the legacy login raises `TrueNASAuthenticationError` asking for the username. Never log the
-  `login_ex` payload, it carries the key. Full SCRAM-SHA-512 / channel
+  on the legacy login raises `TrueNASAuthenticationError` asking for the username. Never log a
+  login payload, it carries the key. Both login requests go out as `_secret_frame`s (params padded
+  with whitespace), because websockets' DEBUG frame log shows each frame's first 48 and last 24
+  characters. Full SCRAM-SHA-512 / channel
   binding auth is explicitly **out of scope** for this step — a possible later addition, not required
   for TrueNAS 25.04+.
 
