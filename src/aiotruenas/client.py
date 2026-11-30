@@ -139,7 +139,10 @@ def _secret_frame(rpc_id: int, method: str, params: list) -> str:
 
     The params array is padded with whitespace (insignificant in JSON), so
     neither the head nor the tail that websockets logs at DEBUG can hold a
-    character of the key. Never log the result.
+    character of the key. That holds only while ``Frame.MAX_LOG_SIZE`` is
+    between 1 and ``_FRAME_PADDING_CAP`` inclusive (see
+    :func:`_frame_log_is_safe`); outside it the padding cannot hide the key.
+    Never log the result.
     """
     if not isinstance(params, list):
         raise TypeError("the params of a secret frame must be a list")
@@ -358,8 +361,10 @@ class TrueNASClient:
         Only for ``connect()``, before the reader of ``ws`` runs: nothing
         routes replies yet, and a lost connection counts as lost at login.
         ``secret=True`` is for a request whose params carry the API key: its
-        frame is padded so that websockets' DEBUG frame log cannot show any
-        part of the params (see :func:`_secret_frame`).
+        frame is padded so that websockets' DEBUG frame log does not show any
+        part of the params, as long as ``Frame.MAX_LOG_SIZE`` is in the range
+        :func:`_frame_log_is_safe` accepts; otherwise it warns once (see
+        :func:`_secret_frame`).
         """
         rpc_id = self._next_id()
         if secret:

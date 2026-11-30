@@ -37,6 +37,14 @@ from aiotruenas.client import (
 
 API_KEY = "1-valid-key"
 OWNER = "ha-reader"
+# A key made only of characters that occur in none of the log lines the leak
+# tests inspect: finding any single one of them there is a (partial) leak.
+RARE_KEY_CHARS = "~^`$#@!"
+
+
+def _key_chars_in(key: str, texts: list[str]) -> set[str]:
+    """The characters of ``key`` that occur anywhere in ``texts``."""
+    return {c for c in key if any(c in text for text in texts)}
 
 
 def make_client(server: FakeTrueNASServer, **kwargs) -> TrueNASClient:
@@ -82,7 +90,7 @@ async def test_login_with_username_uses_login_ex() -> None:
 
 
 @pytest.mark.parametrize(
-    "key", ["7-" + "Zq9Kx4" * 11, "7-Zq9Kx4"], ids=["long", "short"]
+    "key", [RARE_KEY_CHARS * 12, RARE_KEY_CHARS], ids=["long", "short"]
 )
 @pytest.mark.parametrize("username", [OWNER, None], ids=["login_ex", "legacy"])
 async def test_login_does_not_leak_the_key_into_debug_logs(
@@ -107,9 +115,8 @@ async def test_login_does_not_leak_the_key_into_debug_logs(
     assert sent
     # ... and it was padded: the elided tail is whitespace, not params.
     assert all(" " * 20 in m for m in sent)
-    # No 5-character window of the key (prefix and tail included) was logged.
-    windows = {key[i : i + 5] for i in range(len(key) - 4)}
-    assert not [w for w in windows if any(w in m for m in messages)]
+    # Not one character of the key (prefix and tail included) was logged.
+    assert not _key_chars_in(key, messages)
 
 
 @pytest.mark.parametrize(
@@ -131,11 +138,11 @@ def test_secret_frame_keeps_the_params_out_of_the_logged_head_and_tail() -> None
     """Mirror of what websockets logs: a frame's first 2 * cut and last cut
     characters, with cut = MAX_LOG_SIZE // 3 - 1 (48 and 24 by default).
     """
-    key = "SECRETKEY-1234567890"
+    key = RARE_KEY_CHARS * 3
     frame = _secret_frame(1, "auth.login_with_api_key", [key])
     cut = Frame.MAX_LOG_SIZE // 3 - 1
     logged = frame[: 2 * cut] + frame[-cut:]
-    assert not [i for i in range(len(key) - 4) if key[i : i + 5] in logged]
+    assert not _key_chars_in(key, [logged])
     assert key in frame
 
 
@@ -173,10 +180,10 @@ def test_secret_frame_hides_the_key_in_the_real_websockets_frame_log(
     """
     monkeypatch.setattr(Frame, "MAX_LOG_SIZE", log_size)
     assert _frame_log_is_safe()
-    key = "7-" + "Zq9Kx4" * 11
+    key = RARE_KEY_CHARS * 12
     frame = _secret_frame(1, method, [key])
     logged = str(Frame(Opcode.TEXT, frame.encode()))
-    assert not [i for i in range(len(key) - 4) if key[i : i + 5] in logged]
+    assert not _key_chars_in(key, [logged])
 
 
 @pytest.fixture(autouse=True)
@@ -198,7 +205,7 @@ async def test_login_warns_once_per_unsafe_log_size_without_the_key(
     """The login still works; the operator hears of each unsafe size once, and
     nothing logged at any level carries the key.
     """
-    key = "7-Zq9Kx4Zq9Kx4"
+    key = RARE_KEY_CHARS * 2
     async with FakeTrueNASServer(valid_api_key=key, api_key_owner=OWNER) as server:
         client = TrueNASClient(
             server.host, key, use_tls=False, port=server.port, username=username
@@ -210,8 +217,7 @@ async def test_login_warns_once_per_unsafe_log_size_without_the_key(
                 await client.close()
     warnings = _log_size_warnings(caplog)
     assert [r.args[0] for r in warnings] == [0, 10**9]
-    windows = {key[i : i + 5] for i in range(len(key) - 4)}
-    assert not [w for w in windows if any(w in r.getMessage() for r in caplog.records)]
+    assert not _key_chars_in(key, [r.getMessage() for r in caplog.records])
 
 
 async def test_login_does_not_warn_with_a_safe_log_size(monkeypatch, caplog) -> None:
