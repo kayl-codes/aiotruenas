@@ -6,6 +6,9 @@ secrets) in CI or another developer's shell:
 
     TRUENAS_HOST         required, bare hostname/IP (may include ":port")
     TRUENAS_API_KEY      required
+    TRUENAS_API_USER     optional, the user that owns the key; with it the
+                         login uses auth.login_ex, without it the legacy
+                         auth.login_with_api_key plus an auth.me lookup
     TRUENAS_VERIFY_SSL   optional, "true"/"false" (default: true)
 
 Usage:
@@ -230,9 +233,17 @@ async def _check_job_polling(client: TrueNASClient) -> None:
     )
 
 
-async def _run(host: str, api_key: str, *, verify_ssl: bool) -> None:
-    async with TrueNASClient(host, api_key, verify_ssl=verify_ssl) as client:
-        print(f"connected and logged in to {host!r} (verify_ssl={verify_ssl})")
+async def _run(
+    host: str, api_key: str, *, verify_ssl: bool, username: str | None
+) -> None:
+    async with TrueNASClient(
+        host, api_key, verify_ssl=verify_ssl, username=username
+    ) as client:
+        login = "auth.login_ex" if username else "auth.login_with_api_key"
+        print(
+            f"connected and logged in to {host!r} via {login} "
+            f"(verify_ssl={verify_ssl}, key owner={client.username!r})"
+        )
         failed = []
         for method in _METHODS:
             try:
@@ -275,7 +286,14 @@ def main(argv: list[str]) -> None:
     )
 
     try:
-        asyncio.run(_run(host, api_key, verify_ssl=verify_ssl))
+        asyncio.run(
+            _run(
+                host,
+                api_key,
+                verify_ssl=verify_ssl,
+                username=os.environ.get("TRUENAS_API_USER") or None,
+            )
+        )
     except TrueNASError as exc:
         print(f"FAILED with {type(exc).__name__}: {exc}", file=sys.stderr)
         raise

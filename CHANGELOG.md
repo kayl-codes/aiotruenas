@@ -5,6 +5,25 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ## [Unreleased]
 
+### Added
+
+- `TrueNASClient(..., username=...)` and the read-only `TrueNASClient.username` property
+  (kayl-codes/homeassistant-truenas#242). With a username, the login uses `auth.login_ex` with
+  mechanism `API_KEY_PLAIN`, which TrueNAS keeps supporting beyond v27. Its `response_type` is
+  checked: `AUTH_ERR`, `EXPIRED` and `OTP_REQUIRED` raise `TrueNASAuthenticationError`, `REDIRECT`
+  raises `TrueNASConnectionError`, anything else unexpected raises `TrueNASMalformedResponseError`.
+
+### Changed
+
+- Without a username, the client still logs in with `auth.login_with_api_key` (deprecated in
+  TrueNAS 26, removal planned for 27 or 28), then asks `auth.me` for the key's owner. `username`
+  returns it, and every later reconnect of that client uses `auth.login_ex`. If `auth.me` fails or
+  has no `pw_name`, the login still counts and the reason is logged at DEBUG. A timeout or a lost
+  connection during `auth.me` fails `connect()`, like the private-methods option does.
+- If a TrueNAS release no longer offers `auth.login_with_api_key` (`ENOMETHOD`), a login without
+  username raises `TrueNASAuthenticationError` that asks for the username, so callers can start a
+  reauthentication that collects it.
+
 ## [1.9.0] - 2026-11-03
 
 ### Added

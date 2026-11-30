@@ -30,6 +30,7 @@ from aiotruenas import (
 )
 
 API_KEY = "1-valid-key"
+OWNER = "ha-reader"
 
 
 def make_client(server: FakeTrueNASServer, **kwargs) -> TrueNASClient:
@@ -56,6 +57,363 @@ async def test_connect_invalid_api_key() -> None:
         with pytest.raises(TrueNASAuthenticationError):
             await client.connect()
         assert not client.connected
+
+
+async def test_login_with_username_uses_login_ex() -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY, api_key_owner=OWNER) as server:
+        client = make_client(server, username=OWNER)
+        await client.enable_private_methods()
+        await client.connect()
+        try:
+            assert client.connected
+            assert client.username == OWNER
+            assert server.requests == ["auth.login_ex", "core.set_options"]
+            assert server.login_ex_data == [
+                {"mechanism": "API_KEY_PLAIN", "username": OWNER, "api_key": API_KEY}
+            ]
+        finally:
+            await client.close()
+
+
+async def test_login_ex_does_not_leak_the_key_into_debug_logs(caplog) -> None:
+    """websockets logs each frame's head and tail at DEBUG: neither may
+    carry any part of a realistic (64+ character) API key.
+    """
+    long_key = "7-" + "Zq9Kx4" * 11
+    async with FakeTrueNASServer(valid_api_key=long_key, api_key_owner=OWNER) as server:
+        client = TrueNASClient(
+            server.host, long_key, use_tls=False, port=server.port, username=OWNER
+        )
+        with caplog.at_level(logging.DEBUG):
+            await client.connect()
+            await client.close()
+
+    messages = [r.getMessage() for r in caplog.records]
+    # The login frame was logged (its tail is the mechanism, not the key).
+    assert any('"API_KEY_PLAIN"}]}' in m for m in messages)
+    # No 5-character window of the key (prefix and tail included) was logged.
+    windows = {long_key[i : i + 5] for i in range(len(long_key) - 4)}
+    assert not [w for w in windows if any(w in m for m in messages)]
+
+
+async def test_login_without_username_learns_it_from_auth_me() -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY, api_key_owner=OWNER) as server:
+        client = make_client(server)
+        assert client.username is None
+        await client.enable_private_methods()
+        await client.connect()
+        try:
+            assert client.username == OWNER
+            assert server.requests == [
+                "auth.login_with_api_key",
+                "auth.me",
+                "core.set_options",
+            ]
+        finally:
+            await client.close()
+
+
+async def test_empty_username_counts_as_unknown() -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY, api_key_owner=OWNER) as server:
+        async with make_client(server, username="") as client:
+            assert server.requests == ["auth.login_with_api_key", "auth.me"]
+            assert client.username == OWNER
+
+
+async def test_reconnect_after_learned_username_uses_login_ex() -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY, api_key_owner=OWNER) as server:
+        client = make_client(server)
+        await client.connect()
+        await client.close()
+        server.requests.clear()
+
+        await client.connect()
+        try:
+            assert server.requests == ["auth.login_ex"]
+            assert server.login_ex_data[-1]["username"] == OWNER
+        finally:
+            await client.close()
+
+
+@pytest.mark.parametrize(
+    ("owner", "response_type", "match"),
+    [
+        ("someone-else", None, "rejected the API key or the username"),
+        (OWNER, "EXPIRED", "expired"),
+        (OWNER, "OTP_REQUIRED", "one-time password"),
+    ],
+)
+async def test_login_ex_failure_raises_authentication_error(
+    owner: str, response_type: str | None, match: str
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        api_key_owner=owner,
+        login_ex_response_type=response_type,
+    ) as server:
+        client = make_client(server, username=OWNER)
+        with pytest.raises(TrueNASAuthenticationError, match=match) as exc_info:
+            await client.connect()
+        assert API_KEY not in str(exc_info.value)
+        assert not client.connected
+        # No quiet fallback to the deprecated login.
+        assert server.requests == ["auth.login_ex"]
+
+
+async def test_login_ex_redirect_raises_connection_error() -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, login_ex_response_type="REDIRECT"
+    ) as server:
+        client = make_client(server, username=OWNER)
+        with pytest.raises(TrueNASConnectionError, match="another controller") as e:
+            await client.connect()
+        assert "10.0.0.2" in str(e.value)
+        assert not isinstance(e.value, TrueNASAuthenticationError)
+        assert not client.connected
+        assert server.requests == ["auth.login_ex"]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"response_type": "SOMETHING_NEW"},
+        {"response_type": ["SUCCESS"]},
+        {},
+        True,
+    ],
+)
+async def test_login_ex_unexpected_result_is_never_success(result: object) -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        client = make_client(server, username=OWNER)
+        _answer_requests_with(client, {"result": result})
+        with pytest.raises(TrueNASMalformedResponseError):
+            await client.connect()
+        assert not client.connected
+
+
+def _answer_requests_with(client: TrueNASClient, reply: dict) -> None:
+    """Answer every request ``connect()`` sends before its reader with ``reply``."""
+
+    async def fake_request(ws, method, params, *, what):
+        return {"jsonrpc": "2.0", "id": 1, **reply}
+
+    client._request_before_reader = fake_request  # type: ignore[method-assign]
+
+
+#: What TrueNAS 25.10.8 answers when ``login_data`` lacks the username.
+_LOGIN_EX_NO_USERNAME_ERROR = {
+    "code": -32602,
+    "message": "Invalid params",
+    "data": {
+        "errname": "EINVAL",
+        "reason": "login_data.API_KEY_PLAIN.username: Field required",
+    },
+}
+
+
+async def test_login_ex_rpc_error_is_a_call_error() -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        client = make_client(server, username=OWNER)
+        _answer_requests_with(client, {"error": _LOGIN_EX_NO_USERNAME_ERROR})
+        with pytest.raises(TrueNASCallError, match="username: Field required") as e:
+            await client.connect()
+        assert e.value.errname == "EINVAL"
+        assert not isinstance(e.value, TrueNASAuthenticationError)
+
+
+def test_fake_login_ex_rejects_missing_username() -> None:
+    """Pins the fake server to the live 25.10.8 behaviour used above."""
+    server = FakeTrueNASServer(valid_api_key=API_KEY)
+    reply = server._login_ex_reply([{"mechanism": "API_KEY_PLAIN", "api_key": API_KEY}])
+    data = _LOGIN_EX_NO_USERNAME_ERROR["data"]
+    assert reply["error"]["code"] == _LOGIN_EX_NO_USERNAME_ERROR["code"]
+    assert reply["error"]["data"]["errname"] == data["errname"]
+    assert reply["error"]["data"]["reason"] == data["reason"]
+
+
+@pytest.mark.parametrize(
+    ("auth_me", "reason"),
+    [
+        ({"error": {"code": -32001, "message": "Not authorized"}}, "Not authorized"),
+        ({"pw_uid": 950}, "no pw_name"),
+        ({"pw_name": ""}, "no pw_name"),
+        (None, "no pw_name"),
+    ],
+)
+async def test_failed_auth_me_keeps_the_login(
+    auth_me: object, reason: str, caplog
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"auth.me": auth_me}
+    ) as server:
+        client = make_client(server)
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.connect()
+            try:
+                assert client.connected
+                assert client.username is None
+            finally:
+                await client.close()
+
+            # Still unknown: the next login takes the legacy path again.
+            server.requests.clear()
+            await client.connect()
+            try:
+                assert server.requests == ["auth.login_with_api_key", "auth.me"]
+            finally:
+                await client.close()
+
+    records = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.DEBUG, logging.DEBUG]
+    assert all(reason in r.getMessage() for r in records)
+    assert all(API_KEY not in r.getMessage() for r in caplog.records)
+
+
+async def test_auth_me_timeout_fails_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, drop_response_for={"auth.me"}
+    ) as server:
+        # Login gets a generous timeout; only auth.me runs with the short one.
+        client = make_client(server, query_timeout=10.0)
+        login_legacy = client._login_legacy
+
+        async def login_then_shorten(ws):
+            await login_legacy(ws)
+            client._query_timeout = 0.2
+
+        monkeypatch.setattr(client, "_login_legacy", login_then_shorten)
+        with pytest.raises(TrueNASCallTimeoutError, match="auth.me response"):
+            await client.connect()
+        # The request went out: the timeout hit the reply wait, not the send.
+        assert server.requests == ["auth.login_with_api_key", "auth.me"]
+        assert not client.connected
+        assert client.username is None
+        await asyncio.wait_for(client._lock.acquire(), 5)
+        client._lock.release()
+
+        server.drop_response_for.clear()
+        client._query_timeout = 2.0
+        async with asyncio.timeout(5), client:
+            assert client.username == OWNER
+
+
+async def test_connect_cancelled_during_auth_me(monkeypatch) -> None:
+    opened = _record_client_sockets(monkeypatch)
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, drop_response_for={"auth.me"}
+    ) as server:
+        client = make_client(server)
+        # Cancel only once connect() waits for the auth.me reply (its second
+        # reply wait, after the login's), not while it still sends.
+        waits: list[int] = []
+        waiting_for_auth_me = asyncio.Event()
+        real_await_response = client._await_response
+
+        async def tracking_await_response(ws, rpc_id):
+            waits.append(rpc_id)
+            if len(waits) == 2:
+                waiting_for_auth_me.set()
+            return await real_await_response(ws, rpc_id)
+
+        monkeypatch.setattr(client, "_await_response", tracking_await_response)
+        connect_task = asyncio.ensure_future(client.connect())
+        await asyncio.wait_for(waiting_for_auth_me.wait(), 5)
+        await asyncio.wait_for(server.request_seen["auth.me"].wait(), 5)
+
+        connect_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(connect_task, 5)
+        await asyncio.wait_for(opened[0].wait_closed(), 5)
+        assert not client.connected
+        assert client.username is None
+
+        server.drop_response_for.clear()
+        async with asyncio.timeout(5), client:
+            assert client.username == OWNER
+
+
+async def test_learned_username_survives_a_failed_option_request() -> None:
+    """auth.me answered, so the owner is known even if connect() fails later."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, close_on_method={"core.set_options"}
+    ) as server:
+        client = make_client(server)
+        await client.enable_private_methods()
+        with pytest.raises(TrueNASConnectionClosedError):
+            await client.connect()
+        assert client.username == OWNER
+
+        server.close_on_method.clear()
+        server.responses["core.set_options"] = None
+        server.requests.clear()
+        async with client:
+            assert server.requests == ["auth.login_ex", "core.set_options"]
+
+
+async def test_connection_lost_during_auth_me_fails_connect() -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, close_on_method={"auth.me"}
+    ) as server:
+        client = make_client(server)
+        with pytest.raises(TrueNASConnectionClosedError) as exc_info:
+            await client.connect()
+        assert exc_info.value.phase == "login"
+        assert not client.connected
+        assert client.username is None
+
+
+async def test_removed_legacy_login_asks_for_username() -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, legacy_login_removed=True
+    ) as server:
+        client = make_client(server)
+        with pytest.raises(TrueNASAuthenticationError, match="username") as exc_info:
+            await client.connect()
+        assert isinstance(exc_info.value.__cause__, TrueNASCallError)
+        assert exc_info.value.__cause__.code == -32601
+        assert not client.connected
+        assert server.requests == ["auth.login_with_api_key"]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        # What TrueNAS 25.10.8 sends: the JSON-RPC code, no data.
+        (
+            {"code": -32601, "message": "Method does not exist"},
+            TrueNASAuthenticationError,
+        ),
+        # The middleware's errname alone (other code) counts as well.
+        (
+            {"code": -32000, "message": "x", "data": {"errname": "ENOMETHOD"}},
+            TrueNASAuthenticationError,
+        ),
+        # Near miss: neither marker, so the error stays a plain call error.
+        (
+            {"code": -32000, "message": "boom", "data": {"errname": "EFAULT"}},
+            TrueNASCallError,
+        ),
+    ],
+)
+async def test_legacy_login_method_not_found_markers(
+    error: dict, expected: type[Exception]
+) -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        client = make_client(server)
+        _answer_requests_with(client, {"error": error})
+        with pytest.raises(expected) as exc_info:
+            await client.connect()
+        assert type(exc_info.value) is expected
+        assert not client.connected
+
+
+async def test_removed_legacy_login_is_not_needed_with_username() -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, legacy_login_removed=True
+    ) as server:
+        async with make_client(server, username=OWNER) as client:
+            assert client.connected
+        assert server.requests == ["auth.login_ex"]
 
 
 async def test_connection_refused() -> None:
@@ -1824,7 +2182,11 @@ async def test_enable_private_methods_before_connect_sends_after_login() -> None
         await client.connect()
         try:
             assert sent == [_PRIVATE_METHODS_PARAMS]
-            assert server.requests == ["auth.login_with_api_key", "core.set_options"]
+            assert server.requests == [
+                "auth.login_with_api_key",
+                "auth.me",
+                "core.set_options",
+            ]
             # Already sent by connect(): no second request on this connection.
             await client.enable_private_methods()
             assert sent == [_PRIVATE_METHODS_PARAMS]

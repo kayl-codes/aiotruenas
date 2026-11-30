@@ -47,6 +47,33 @@ Connection and protocol failures are raised as typed exceptions (see `aiotruenas
 rather than returned as an error code/string, so callers can `except TrueNASAuthenticationError`,
 `except TrueNASConnectionError`, etc.
 
+### Login
+
+Pass the TrueNAS user that owns the API key as `username` to log in with `auth.login_ex`
+(mechanism `API_KEY_PLAIN`), the login TrueNAS keeps supporting beyond v27:
+
+```python
+async with TrueNASClient(
+    "truenas.local", "1-abcdef...", username="ha-reader"
+) as client:
+    ...
+```
+
+Without `username`, the client logs in with `auth.login_with_api_key`, which TrueNAS 26 deprecates
+and plans to remove in 27 or 28, and then asks `auth.me` for the key's owner. `client.username`
+returns that owner (or the username you passed), and later reconnects of the same client use
+`auth.login_ex`. Store it and pass it next time. If `auth.me` answers with an error or without
+`pw_name`, the login still counts and `client.username` stays `None` (logged at DEBUG); a timeout
+or a lost connection during `auth.me` fails `connect()`.
+
+Login failures raise `TrueNASAuthenticationError`: a wrong key or username (`AUTH_ERR`), an expired
+key (`EXPIRED`), a demanded one-time password (`OTP_REQUIRED`), and a login without `username` on a TrueNAS release that no longer offers
+`auth.login_with_api_key` (the message asks for the username). A `REDIRECT` (standby controller of
+an HA system) raises `TrueNASConnectionError`, and an unknown `response_type` raises
+`TrueNASMalformedResponseError`. A JSON-RPC error reply to the login call itself (for example
+`EINVAL` for a missing field) is not an authentication result: it raises `TrueNASCallError`, like
+any other call. A failed login is never treated as a success.
+
 ### Connection lifecycle
 
 - `close()` ends the connection at once: pending calls fail with `TrueNASConnectionClosedError`
