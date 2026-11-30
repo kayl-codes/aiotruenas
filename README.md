@@ -70,7 +70,9 @@ Login failures raise `TrueNASAuthenticationError`: a wrong key or username (`AUT
 key (`EXPIRED`), a demanded one-time password (`OTP_REQUIRED`), and a login without `username` on a TrueNAS release that no longer offers
 `auth.login_with_api_key` (the message asks for the username). A `REDIRECT` (standby controller of
 an HA system) raises `TrueNASConnectionError`, and an unknown `response_type` raises
-`TrueNASMalformedResponseError`. A failed login is never treated as a success.
+`TrueNASMalformedResponseError`. A JSON-RPC error reply to the login call itself (for example
+`EINVAL` for a missing field) is not an authentication result: it raises `TrueNASCallError`, like
+any other call. A failed login is never treated as a success.
 
 ### Connection lifecycle
 
