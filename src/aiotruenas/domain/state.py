@@ -571,6 +571,25 @@ def _aggregate_alerts(active: list[dict[str, Any]]) -> _AlertsMap:
     return result
 
 
+def _log_repr(value: object) -> str:
+    """``repr(value)`` for a log line, which can never raise.
+
+    Logging formats a record's arguments inside its own error handling, so a
+    value whose ``repr()`` fails (a payload nested deeper than the recursion
+    limit, a ``__repr__`` that raises) only costs that one record. A caller
+    that builds the text itself, before logging, has to keep that property:
+    an exception here would abort the refresh that was only reporting a
+    failure.
+    """
+    try:
+        return repr(value)
+    except Exception as err:
+        # Whatever went wrong, the failure being reported must still be recorded.
+        # Only class names go into the text: the error's own message can carry
+        # remote text again.
+        return f"<unrepresentable {type(value).__qualname__}: {type(err).__name__}>"
+
+
 class TrueNASState:
     """Normalized TrueNAS domain state, refreshed one endpoint at a time.
 
@@ -2485,7 +2504,7 @@ class TrueNASState:
                 # ``reason`` is remote input (a server error message, a
                 # malformed payload): log its repr so a newline or control
                 # character in it cannot forge log entries.
-                reason_text = repr(reason)
+                reason_text = _log_repr(reason)
                 if warning:
                     _LOGGER.warning(warning, *args, reason_text)
                 else:
@@ -2613,7 +2632,7 @@ class TrueNASState:
                 vals["temperature"] = matched
             else:
                 _LOGGER.debug(
-                    "Invalid temperature value %r for disk uid=%s", matched, uid
+                    "Invalid temperature value %r for disk uid=%r", matched, uid
                 )
 
     async def get_systeminfo(self) -> _SystemInfoMap:

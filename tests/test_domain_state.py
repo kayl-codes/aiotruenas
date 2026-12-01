@@ -6,6 +6,8 @@ import asyncio
 import copy
 import itertools
 import logging
+import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -7355,12 +7357,12 @@ async def test_unrecognized_alert_level_logs_escape_the_alert_uuid(
 @pytest.mark.parametrize(
     "reason",
     [
-        "boom\nFORGED entry",
-        "boom\rFORGED entry",
-        "boom\x1b[2KFORGED entry",
-        ("model", "boom\nFORGED entry"),
-        {"k": "boom\nFORGED entry"},
-        TrueNASCallError("boom\nFORGED entry"),
+        _FORGED,
+        _FORGED.replace("\n", "\r"),
+        _FORGED.replace("\n", "\x1b[2K"),
+        ("model", _FORGED),
+        {"k": _FORGED},
+        TrueNASCallError(_FORGED),
     ],
     ids=["newline", "carriage-return", "escape-sequence", "tuple", "dict", "error"],
 )
@@ -7382,6 +7384,58 @@ async def test_note_fallback_outcome_logs_any_reason_as_one_escaped_line(
     assert len(messages) == 1
     assert "FORGED" in messages[0]
     assert all(ch not in messages[0] for ch in "\n\r\x1b")
+
+
+class _BrokenRepr:
+    def __repr__(self) -> str:
+        raise ValueError("no repr")
+
+
+def _nested_beyond_the_recursion_limit() -> list[Any]:
+    value: list[Any] = []
+    for _ in range(sys.getrecursionlimit() * 100):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ("make_reason", "placeholder"),
+    [
+        (_nested_beyond_the_recursion_limit, "<unrepresentable list: RecursionError>"),
+        (_BrokenRepr, "<unrepresentable _BrokenRepr: ValueError>"),
+    ],
+    ids=["too-deeply-nested", "repr-raises"],
+)
+@pytest.mark.parametrize(
+    ("template", "prefix"),
+    [("Custom failure: %s", "Custom failure: "), ("", "Fallback path 'k' failed: ")],
+    ids=["warning", "generic"],
+)
+async def test_note_fallback_outcome_survives_a_reason_without_a_repr(
+    make_reason: Callable[[], object],
+    placeholder: str,
+    template: str,
+    prefix: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The reason is turned into text here, before logging, so a value whose
+    ``repr()`` fails must not abort the refresh that only reports it: the
+    failure is still recorded and warned about once, with a placeholder that
+    names the type and the error class (never the error's text). Both
+    branches (a caller's template and the generic line) share that text."""
+    reason = make_reason()
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        for _ in range(2):
+            state._note_fallback_outcome(
+                "k", failed=True, warning=template, reason=reason
+            )
+
+    messages = _state_log_messages(caplog, logging.WARNING, "")
+    assert messages == [f"{prefix}{placeholder}"]
+    assert state._fallback_failing["k"] is True
 
 
 @pytest.mark.parametrize(
@@ -7423,12 +7477,25 @@ async def test_pool_capacity_debug_lines_escape_the_pool_id(
     _assert_single_escaped_line(messages[0])
 
 
+@pytest.mark.parametrize(
+    ("temperatures", "needles"),
+    [
+        (
+            {"elsewhere": 30.0},
+            ("Disk mapping collision", "No matching temperature entry"),
+        ),
+        ({"sda\nFORGED entry": "hot"}, ("Invalid temperature value",)),
+    ],
+    ids=["no-entry", "invalid-value"],
+)
 async def test_disk_debug_lines_escape_server_derived_ids(
+    temperatures: dict[str, Any],
+    needles: tuple[str, ...],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Two disks sharing a name collide in the name map, and neither has a
-    ``disk.temperatures`` entry: both DEBUG lines show the disk ids (and the
-    colliding key) escaped."""
+    """Two disks sharing a name collide in the name map, so ``disk.temperatures``
+    decides their temperature: with no entry for them, or a non-numeric one,
+    the DEBUG lines show the disk ids (and the colliding key) escaped."""
     shared_name = "sda\nFORGED entry"
     disks = [
         {
@@ -7454,7 +7521,7 @@ async def test_disk_debug_lines_escape_server_derived_ids(
             "reporting.netdata_graph": [
                 {"identifier": "x", "aggregations": {"mean": {shared_name: 35.0}}}
             ],
-            "disk.temperatures": {"elsewhere": 30.0},
+            "disk.temperatures": temperatures,
         },
     ) as server:
         async with make_client(server) as client:
@@ -7463,7 +7530,7 @@ async def test_disk_debug_lines_escape_server_derived_ids(
             with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
                 await state.get_disk()
 
-    for needle in ("Disk mapping collision", "No matching temperature entry"):
+    for needle in needles:
         messages = _state_log_messages(caplog, logging.DEBUG, needle)
         assert messages, needle
         for message in messages:

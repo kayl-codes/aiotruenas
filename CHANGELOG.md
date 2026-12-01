@@ -32,8 +32,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   `Malformed ... response`: a server error message or payload), the INFO line for a refused
   `smb.status`, the alert `uuid` in the unrecognized-alert-level lines, the pool id in the pool
   capacity DEBUG lines, and the disk name and id in the disk-mapping and disk-temperature DEBUG
-  lines. Log text changes only in form: an error now reads `TrueNASCallError('...')` and a
-  string is quoted.
+  lines (including the line for a non-numeric `disk.temperatures` value). Log text changes only
+  in form: an error now reads `TrueNASCallError('...')` and a string is quoted. A reason that
+  cannot be turned into text (a payload nested deeper than the recursion limit) shows as
+  `<unrepresentable list>` instead of aborting the refresh that reports it.
 - `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
   graph name as a logging argument instead of building it into the message template. A `%` in
   a name would have made the deferred formatting fail, so the record was dropped (with a
