@@ -79,8 +79,11 @@ and are the reference for these rules; the README's "Semantics" and stale-data p
   `<unrepresentable T: ErrClass>` instead of costing the record. A `str` from the server may use `%r` directly.
   Flag a server value passed raw to a `%s` placeholder, a nested server value inside a `%r` argument, an eager
   `repr()` / f-string built before the call (it also runs for a disabled level), and server text built into the
-  message template instead of passed as an argument. Not covered: exception messages (not log arguments) and
-  caller-supplied values such as the host.
+  message template instead of passed as an argument. An exception message that carries server text reaches the
+  log too when the exception is logged (`_LOGGER.exception`, `exc_info=`), as the traceback's last line: build
+  such a message with the server value as `!r` (as the `_malformed(...)` messages do), never raw. An exception that
+  is only raised and never logged by the library is not a log line. Not covered: caller-supplied values such as
+  the host.
 - **Docs follow behaviour:** a change to what a public method raises, tolerates or returns updates its docstring,
   the README contract text and `CHANGELOG.md` (`[Unreleased]`) in the same PR.
 
