@@ -256,30 +256,46 @@ def test_hide_login_frames_keeps_records_without_frames() -> None:
     assert (plain.getMessage(), keyed.getMessage()) == ("a b", "1")
 
 
-@pytest.mark.parametrize(
-    "disabled_ancestor", ["websockets.client", "websockets", "", None]
-)
-def test_client_logger_follows_a_disabled_ancestor(
-    disabled_ancestor: str | None,
+@pytest.mark.parametrize("disabled_ancestor", ["websockets.client", "websockets", ""])
+def test_client_logger_drops_records_while_an_ancestor_is_disabled(
+    disabled_ancestor: str,
 ) -> None:
     # Logger.disabled does not reach children: an application that silenced
     # websockets.client (or any logger above it, the root included) must not see
-    # this child's records either. The check walks the whole chain.
-    names = ["websockets.client", "websockets", ""]
-    loggers = {name: logging.getLogger(name) for name in names}
-    child = logging.getLogger(CLIENT_FRAME_LOGGER)
-    saved = {name: logger.disabled for name, logger in loggers.items()}
-    saved_child = child.disabled
+    # this child's records either, neither on the child's own handlers nor on the
+    # ancestors' ones. That holds when it silences the ancestor after the
+    # connection opened too, and the records return once it is enabled again.
+    ancestor = logging.getLogger(disabled_ancestor)
+    child = _websockets_logger()
+    seen_by_child: list[str] = []
+    seen_by_ancestor: list[str] = []
+
+    class Collect(logging.Handler):
+        def __init__(self, seen: list[str]) -> None:
+            super().__init__()
+            self.seen = seen
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.seen.append(record.getMessage())
+
+    handlers = [(child, Collect(seen_by_child)), (ancestor, Collect(seen_by_ancestor))]
+    saved = ancestor.disabled, child.level
+    for logger, handler in handlers:
+        logger.addHandler(handler)
+    child.setLevel(logging.DEBUG)
     try:
-        for name, logger in loggers.items():
-            logger.disabled = name == disabled_ancestor
-        child.disabled = False
-        assert _websockets_logger() is child
-        assert child.disabled is (disabled_ancestor is not None)
+        child.debug("before")
+        ancestor.disabled = True
+        child.debug("while disabled")
+        ancestor.disabled = False
+        child.debug("after")
     finally:
-        for name, logger in loggers.items():
-            logger.disabled = saved[name]
-        child.disabled = saved_child
+        for logger, handler in handlers:
+            logger.removeHandler(handler)
+        ancestor.disabled, level = saved
+        child.setLevel(level)
+    assert seen_by_child == ["before", "after"]
+    assert seen_by_ancestor == ["before", "after"]
 
 
 @pytest.mark.parametrize(

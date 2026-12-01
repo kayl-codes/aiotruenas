@@ -32,8 +32,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   connections now log through the logger `websockets.client.aiotruenas`, a child of
   `websockets.client`: level and handlers set on `websockets` or `websockets.client` still apply,
   but a logging filter on `websockets.client` or a match on that logger's name no longer sees
-  them. If `websockets.client` or a logger above it is disabled when a connection opens, the
-  client's logger is disabled too, and stays so. It shows any frame of a login request as `TEXT '<login request hidden>'`, whatever `WEBSOCKETS_MAX_LOG_SIZE` is, and
+  them. While `websockets.client` or a logger above it is disabled, the client's logger drops
+  its records too, so they reach no handler (a disabled logger does not silence its children by
+  itself). A login request, whatever `WEBSOCKETS_MAX_LOG_SIZE` is, shows as
+  `TEXT '<login request hidden>'`, and
   that includes a `call()` of a login method. Both login requests also pad their params with
   whitespace (insignificant in JSON), at most 2048 characters on each side, because TrueNAS closes
   a connection that has not logged in yet when it sends more than 8 kB (seen live: close code
