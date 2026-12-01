@@ -7468,3 +7468,125 @@ async def test_disk_debug_lines_escape_server_derived_ids(
         assert messages, needle
         for message in messages:
             _assert_single_escaped_line(message)
+
+
+# --- graph names go into log lines as arguments, not into the template ----
+
+_PERCENT_GRAPH = "up%dcharge"
+_NETDATA_ERROR = {
+    "error": {
+        "code": -32603,
+        "message": "Internal error",
+        "data": {"error": 1, "errname": "EFAULT", "reason": None},
+    }
+}
+_NETDATA_READING = [{"identifier": "x", "aggregations": {"mean": {"v": 1.0}}}]
+
+
+def _graph_messages(
+    caplog: pytest.LogCaptureFixture, level: int, needle: str
+) -> list[str]:
+    """Messages of the state logger; ``getMessage()`` raises on a template
+    that does not format."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "aiotruenas.domain.state"
+        and r.levelno == level
+        and needle in r.getMessage()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("response", "level", "expected"),
+    [
+        (_NETDATA_ERROR, logging.WARNING, "Failed to query 'up%dcharge' UPS"),
+        ("garbage", logging.WARNING, "Malformed 'up%dcharge' UPS netdata graph"),
+        (_NETDATA_READING, logging.DEBUG, "'up%dcharge' UPS netdata graph query rec"),
+    ],
+    ids=["failed", "malformed", "recovered"],
+)
+async def test_ups_graph_log_lines_survive_a_percent_in_the_graph_name(
+    response: Any, level: int, expected: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``%`` in the graph name must reach the log as text, not break the
+    template's deferred formatting."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"reporting.netdata_graph": response}
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            # The recovery line only logs after an earlier failure.
+            state._fallback_failing[
+                f"{state_module._UPS_GRAPH_KEY_PREFIX}{_PERCENT_GRAPH}"
+            ] = level == logging.DEBUG
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state._query_ups_graphs([_PERCENT_GRAPH], {})
+
+    assert len(_graph_messages(caplog, level, expected)) == 1
+
+
+async def test_systemstat_graph_log_lines_survive_a_percent_in_the_graph_name(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The three per-graph lines of the systemstats refresh (failed,
+    recovered, no usable reading) each name the graph, ``%`` included."""
+    name = "sys%dstat"
+    usable = [True]
+    monkeypatch.setattr(state_module, "_SYSTEMSTATS_GRAPHS", (name,))
+    monkeypatch.setattr(
+        state_module, "_SYSTEMSTAT_HANDLERS", {name: lambda _raw, _info: usable[0]}
+    )
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"reporting.netdata_graph": _NETDATA_ERROR}
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state._refresh_systemstat_graphs({}, {}, is_virtual=False)
+                server.responses["reporting.netdata_graph"] = _NETDATA_READING
+                await state._refresh_systemstat_graphs({}, {}, is_virtual=False)
+                usable[0] = False
+                await state._refresh_systemstat_graphs({}, {}, is_virtual=False)
+
+    assert (
+        len(_graph_messages(caplog, logging.WARNING, "Failed to update 'sys%dstat'"))
+        == 1
+    )
+    assert (
+        len(
+            _graph_messages(
+                caplog, logging.DEBUG, "'sys%dstat' systemstat graph recovered"
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            _graph_messages(
+                caplog,
+                logging.WARNING,
+                "'sys%dstat' systemstat graph returned no usable reading",
+            )
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("usable", [False, True], ids=["malformed", "recovered"])
+async def test_primary_query_log_lines_survive_a_percent_in_the_method_name(
+    usable: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    method = "pool%d.query"
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._fallback_failing["k"] = usable
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state._note_primary_query_outcome("k", [{"id": 1}] if usable else "x", method)
+
+    level = logging.DEBUG if usable else logging.WARNING
+    needle = f"{method!r} recovered" if usable else f"Malformed {method!r} response"
+    assert len(_graph_messages(caplog, level, needle)) == 1

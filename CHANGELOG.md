@@ -34,6 +34,12 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   capacity DEBUG lines, and the disk name and id in the disk-mapping and disk-temperature DEBUG
   lines. Log text changes only in form: an error now reads `TrueNASCallError('...')` and a
   string is quoted.
+- `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
+  graph name as a logging argument instead of building it into the message template. A `%` in
+  a name would have made the deferred formatting fail, so the record was dropped (with a
+  logging-error traceback on stderr). Today the names are fixed constants without a `%`, so this
+  is hardening and no log text changes. The same goes for the RPC method name in the "Malformed
+  ... response" line of the list endpoints.
 - The API key no longer appears in websockets' DEBUG frame log. That log shows the first 48 and
   the last 24 characters of each text frame (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), which
   exposed the last characters of the key on the `auth.login_with_api_key` frame. The client's

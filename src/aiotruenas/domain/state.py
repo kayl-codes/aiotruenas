@@ -1367,7 +1367,8 @@ class TrueNASState:
             self._note_fallback_outcome(
                 key,
                 failed=True,
-                warning=f"Failed to query '{graph_name}' UPS netdata graph: %s",
+                warning="Failed to query '%s' UPS netdata graph: %s",
+                args=(graph_name,),
                 reason=result,
             )
             return None
@@ -1389,14 +1390,16 @@ class TrueNASState:
             self._note_fallback_outcome(
                 key,
                 failed=True,
-                warning=f"Malformed '{graph_name}' UPS netdata graph response: %s",
+                warning="Malformed '%s' UPS netdata graph response: %s",
+                args=(graph_name,),
                 reason=result,
             )
             return None
         self._note_fallback_outcome(
             key,
             failed=False,
-            recovered=f"'{graph_name}' UPS netdata graph query recovered",
+            recovered="'%s' UPS netdata graph query recovered",
+            args=(graph_name,),
         )
         return value
 
@@ -2444,6 +2447,7 @@ class TrueNASState:
         failed: bool,
         warning: str = "",
         recovered: str = "",
+        args: tuple[object, ...] = (),
         reason: object = None,
     ) -> None:
         """Track a cached-fallback code path's failing/recovered state.
@@ -2469,6 +2473,12 @@ class TrueNASState:
         formatting and is silently swallowed by ``Handler.handleError()``.
         Falling back to a generic message keyed by ``key`` keeps that
         mistake visible instead of silently dropping the log line.
+
+        A value that belongs in the message (a graph name) goes in ``args``
+        and is filled into the template's leading ``%s`` placeholders --
+        ``warning`` gets ``args`` followed by ``reason``, ``recovered`` gets
+        ``args`` -- never into the template itself: a ``%`` in an
+        interpolated value would break the deferred formatting the same way.
         """
         if failed:
             if not self._fallback_failing.get(key, False):
@@ -2477,13 +2487,13 @@ class TrueNASState:
                 # character in it cannot forge log entries.
                 reason_text = repr(reason)
                 if warning:
-                    _LOGGER.warning(warning, reason_text)
+                    _LOGGER.warning(warning, *args, reason_text)
                 else:
                     _LOGGER.warning("Fallback path '%s' failed: %s", key, reason_text)
                 self._fallback_failing[key] = True
         elif self._fallback_failing.pop(key, False):
             if recovered:
-                _LOGGER.debug(recovered)
+                _LOGGER.debug(recovered, *args)
             else:
                 _LOGGER.debug("Fallback path '%s' recovered", key)
 
@@ -2537,12 +2547,13 @@ class TrueNASState:
             self._note_fallback_outcome(
                 key,
                 failed=True,
-                warning=f"Malformed {method!r} response: %s",
+                warning="Malformed %r response: %s",
+                args=(method,),
                 reason=raw,
             )
         else:
             self._note_fallback_outcome(
-                key, failed=False, recovered=f"{method!r} recovered"
+                key, failed=False, recovered="%r recovered", args=(method,)
             )
 
     async def _fallback_disk_temperatures(self, stale_uids: list[Hashable]) -> None:
@@ -2795,7 +2806,8 @@ class TrueNASState:
                 self._note_fallback_outcome(
                     key,
                     failed=True,
-                    warning=f"Failed to update '{graph_name}' systemstat graph: %s",
+                    warning="Failed to update '%s' systemstat graph: %s",
+                    args=(graph_name,),
                     reason=result,
                 )
                 continue
@@ -2805,17 +2817,16 @@ class TrueNASState:
                 self._note_fallback_outcome(
                     key,
                     failed=False,
-                    recovered=f"'{graph_name}' systemstat graph recovered",
+                    recovered="'%s' systemstat graph recovered",
+                    args=(graph_name,),
                 )
             else:
                 stale.add(graph_name)
                 self._note_fallback_outcome(
                     key,
                     failed=True,
-                    warning=(
-                        f"'{graph_name}' systemstat graph returned no usable "
-                        "reading: %s"
-                    ),
+                    warning="'%s' systemstat graph returned no usable reading: %s",
+                    args=(graph_name,),
                     reason=result,
                 )
         return stale
