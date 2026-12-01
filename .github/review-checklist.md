@@ -71,6 +71,16 @@ and are the reference for these rules; the README's "Semantics" and stale-data p
   already have taken effect on the server, so the client does not resend it on its
   own; that operation's documented handling decides. Flag a done-state change placed
   before the request it depends on.
+- **Server text in log lines:** text that came from the server (an error message, a close reason, a payload, a
+  name or id in a reply) reaches a `_LOGGER` call only as a repr, so a newline or control character in it cannot
+  start a forged log entry. A value that is not a plain `str` (an error, a list or dict, anything nested) goes in as
+  `LazyRepr(value)` (`aiotruenas._logtext`) with a `%s` placeholder: it is turned into text only when the record is
+  emitted, and a value whose `repr()` fails (nested past the recursion limit, a `__repr__` that raises) shows as
+  `<unrepresentable T: ErrClass>` instead of costing the record. A `str` from the server may use `%r` directly.
+  Flag a server value passed raw to a `%s` placeholder, a nested server value inside a `%r` argument, an eager
+  `repr()` / f-string built before the call (it also runs for a disabled level), and server text built into the
+  message template instead of passed as an argument. Not covered: exception messages (not log arguments) and
+  caller-supplied values such as the host.
 - **Docs follow behaviour:** a change to what a public method raises, tolerates or returns updates its docstring,
   the README contract text and `CHANGELOG.md` (`[Unreleased]`) in the same PR.
 
