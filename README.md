@@ -74,6 +74,19 @@ an HA system) raises `TrueNASConnectionError`, and an unknown `response_type` ra
 `EINVAL` for a missing field) is not an authentication result: it raises `TrueNASCallError`, like
 any other call. A failed login is never treated as a success.
 
+### Logging
+
+The client does not log with the `websockets` default logger. Its connections log through
+`websockets.client.aiotruenas`, a child of `websockets.client`, so level and handlers you set on
+`websockets` or `websockets.client` still apply. A logging filter on `websockets.client`, or a
+match on the logger's name, no longer sees these records. While `websockets.client` or a logger
+above it is disabled, the client's logger drops its records too.
+
+At DEBUG, websockets logs every frame, but each text frame only with its first 48 and last 24
+characters (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`). A login request is never shown, whatever
+the size: it appears as `TEXT '<login request hidden>'`, also for a `call()` of a login method.
+Other requests show their parameters like websockets does.
+
 ### Connection lifecycle
 
 - `close()` ends the connection at once: pending calls fail with `TrueNASConnectionClosedError`
