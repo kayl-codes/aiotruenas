@@ -23,7 +23,6 @@ from .exceptions import (
     TrueNASCallTimeoutError,
     TrueNASConnectionClosedError,
     TrueNASConnectionError,
-    TrueNASError,
     TrueNASMalformedResponseError,
 )
 
@@ -504,8 +503,10 @@ class TrueNASClient:
         response = await self._request_before_reader(ws, _AUTH_ME, [], what=_AUTH_ME)
         reason: object
         if response.get(_KEY_ERROR):
-            # The error carries the server's message: log it as a repr.
-            reason = LazyRepr(build_call_error(response[_KEY_ERROR]))
+            # The raw error is server data of any shape: log it as a repr,
+            # without first building an exception from it (``str()`` of a
+            # deeply nested list would raise and abort the login).
+            reason = LazyRepr(response[_KEY_ERROR])
         else:
             result = response.get(_KEY_RESULT)
             owner = result.get("pw_name") if isinstance(result, dict) else None
@@ -528,7 +529,7 @@ class TrueNASClient:
             ws, _SET_OPTIONS, [_PRIVATE_METHODS_OPTION], what=_SET_OPTIONS
         )
         if response.get(_KEY_ERROR):
-            self._log_private_methods_failure(build_call_error(response[_KEY_ERROR]))
+            self._log_private_methods_failure(response[_KEY_ERROR])
         elif _KEY_RESULT not in response:
             self._log_private_methods_failure(
                 TrueNASMalformedResponseError(
@@ -536,15 +537,18 @@ class TrueNASClient:
                 )
             )
 
-    def _log_private_methods_failure(self, err: TrueNASError) -> None:
-        """Log a rejected ``core.set_options`` once as a warning, then at DEBUG."""
+    def _log_private_methods_failure(self, err: object) -> None:
+        """Log a rejected ``core.set_options`` once as a warning, then at DEBUG.
+
+        ``err`` is the server's raw error object, or an exception the client
+        built for a reply without a result. It is only logged, as a repr.
+        """
         log = _LOGGER.debug if self._private_methods_warned else _LOGGER.warning
         self._private_methods_warned = True
         log(
             "TrueNAS %s: could not enable private methods (%s); private "
             "methods still work, but TrueNAS logs a warning for each call",
             self._host,
-            # A rejected call carries the server's message: log it as a repr.
             LazyRepr(err),
         )
 

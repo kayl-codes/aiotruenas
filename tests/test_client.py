@@ -2876,14 +2876,30 @@ def _nested_beyond_the_recursion_limit() -> list:
     return value
 
 
+_NESTED_ERROR_CASES = [
+    pytest.param("dict", "<unrepresentable dict: RecursionError>", id="dict"),
+    pytest.param("list", "<unrepresentable list: RecursionError>", id="list"),
+]
+
+
+def _nested_error_reply(kind: str) -> dict:
+    """A reply whose ``error`` has no repr: a dict with a nested message, or
+    a nested list as the error itself (the non-dict shape)."""
+    nested = _nested_beyond_the_recursion_limit()
+    error = {"code": -32001, "message": nested} if kind == "dict" else nested
+    return {"error": error}
+
+
+@pytest.mark.parametrize(("kind", "placeholder"), _NESTED_ERROR_CASES)
 async def test_auth_me_error_without_a_repr_keeps_the_login_and_the_record(
-    monkeypatch: pytest.MonkeyPatch, caplog
+    kind: str, placeholder: str, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
-    """The error's message is server data of any shape: one nested past the
-    recursion limit has no repr, and must neither fail the login nor cost
-    the DEBUG record that explains the missing owner."""
+    """The error is server data of any shape: one nested past the recursion
+    limit has no repr (nor a ``str()``, which building an exception from a
+    non-dict error would need), and must neither fail the login nor cost the
+    DEBUG record that explains the missing owner."""
     client = TrueNASClient("nas.invalid", API_KEY)
-    reply = {"error": {"code": -32001, "message": _nested_beyond_the_recursion_limit()}}
+    reply = _nested_error_reply(kind)
 
     async def request(*args: object, **kwargs: object) -> dict:
         return reply
@@ -2893,7 +2909,25 @@ async def test_auth_me_error_without_a_repr_keeps_the_login_and_the_record(
         owner = await client._fetch_key_owner(cast(ClientConnection, object()))
     assert owner is None
     (record,) = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
-    assert "<unrepresentable TrueNASCallError: RecursionError>" in record.getMessage()
+    assert placeholder in record.getMessage()
+
+
+@pytest.mark.parametrize(("kind", "placeholder"), _NESTED_ERROR_CASES)
+async def test_private_methods_error_without_a_repr_keeps_the_record(
+    kind: str, placeholder: str, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+    reply = _nested_error_reply(kind)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return reply
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._send_private_methods_option(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert placeholder in record.getMessage()
 
 
 class _ErrorWithoutRepr(TrueNASCallError):
