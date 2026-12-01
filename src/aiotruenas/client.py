@@ -14,7 +14,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 from websockets.protocol import State
 
-from ._errors import build_call_error, classify_connect_exception
+from ._errors import build_call_error, classify_connect_exception, is_method_not_found
 from .exceptions import (
     TrueNASAuthenticationError,
     TrueNASCallError,
@@ -59,8 +59,6 @@ _LOGIN_LEGACY = "auth.login_with_api_key"
 _LOGIN_EX = "auth.login_ex"
 _AUTH_ME = "auth.me"
 _WHAT_LOGIN = "login"
-_JSONRPC_METHOD_NOT_FOUND = -32601
-_ERRNAME_NO_METHOD = "ENOMETHOD"
 #: ``auth.login_ex`` answers a failed login with a normal result whose
 #: ``response_type`` says why, not with a JSON-RPC error.
 _LOGIN_EX_SUCCESS = "SUCCESS"
@@ -93,13 +91,6 @@ def _normalize_params(params: list | dict | None) -> list | dict:
     if params is None:
         return []
     return params if isinstance(params, list) else [params]
-
-
-def _is_method_not_found(error: TrueNASCallError) -> bool:
-    """Whether TrueNAS answered that the called method does not exist."""
-    return (
-        error.errname == _ERRNAME_NO_METHOD or error.code == _JSONRPC_METHOD_NOT_FOUND
-    )
 
 
 def _check_login_ex_result(result: Any) -> None:
@@ -349,7 +340,7 @@ class TrueNASClient:
         )
         if response.get(_KEY_ERROR):
             error = build_call_error(response[_KEY_ERROR])
-            if _is_method_not_found(error):
+            if is_method_not_found(error):
                 raise TrueNASAuthenticationError(
                     f"this TrueNAS version no longer offers {_LOGIN_LEGACY!r}; "
                     "pass the username that owns the API key to log in "

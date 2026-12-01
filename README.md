@@ -149,8 +149,14 @@ those fields are instead reset to their own normalized defaults (e.g. `"unknown"
 over from the previous snapshot the way a malformed response's fields are. `get_directoryservices()`
 and `get_ups()` are narrower still: on a partial failure (the status call, or a single graph) they
 still refresh every other field from the fresh response and only carry over the one piece that
-failed, rather than leaving the whole cached snapshot untouched. `_add_boot_pool()` (part of
-`get_pool()`) follows the same carry-over pattern for a malformed/empty `boot.get_state()` response,
+failed, rather than leaving the whole cached snapshot untouched. `get_directoryservices()` also
+treats a TrueNAS release without `directoryservices.config` (reported missing on 25.04; the 25.04
+API docs do not list it, 25.10 does) as "no directory service": it returns `{}`, does not list
+`"directoryservices"` in `stale_endpoints` (unsupported is not a stale value) and logs once at
+DEBUG. It still tries the call on every poll, so an upgrade needs no reconnect. A directory service
+configured on such a release is not reported. Any other call error is raised, and so is a missing
+`directoryservices.status` once the config exists. `_add_boot_pool()` (part of `get_pool()`) follows
+the same carry-over pattern for a malformed/empty `boot.get_state()` response,
 when a previously cached boot-pool entry actually exists to carry over into `ds["pool"]` instead of
 silently dropping it; a response with nothing to carry over (`boot.get_state` has never once
 succeeded) is not reported as stale — there is no previous value to call stale, and permanently

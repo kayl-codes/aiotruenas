@@ -24,6 +24,17 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   username raises `TrueNASAuthenticationError` that asks for the username, so callers can start a
   reauthentication that collects it.
 
+### Fixed
+
+- `TrueNASState.get_directoryservices()` no longer raises on a TrueNAS release that does not have
+  `directoryservices.config` (reported on 25.04, kayl-codes/homeassistant-truenas#196). It returns
+  an empty map like "no directory service configured", keeps `"directoryservices"` out of
+  `stale_endpoints` and logs the first occurrence once at DEBUG. The call is still tried on every
+  poll, so an upgrade is picked up without reconnecting. A directory service configured on such a
+  release is not reported. Other call errors, and a missing
+  `directoryservices.status` once the config exists, are still raised. A real server answers an
+  unknown method with JSON-RPC `-32601` and no `errname`, so the check accepts both.
+
 ## [1.9.0] - 2026-11-03
 
 ### Added

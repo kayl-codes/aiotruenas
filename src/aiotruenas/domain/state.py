@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from logging import getLogger
 from typing import Any, TypedDict, cast
 
+from .._errors import is_method_not_found
 from ..client import TrueNASClient
 from ..exceptions import TrueNASCallError, TrueNASError
 from ._helpers import (
@@ -672,6 +673,10 @@ class TrueNASState:
         # FULL_ADMIN); get_smb() then stops querying it for this object's
         # lifetime instead of failing the same way every poll.
         self._smb_denied = False
+        # Only throttles the DEBUG line for a TrueNAS without
+        # ``directoryservices.config``; unlike ``_smb_denied`` it never stops
+        # the query, so a later upgrade is picked up on the next poll.
+        self._directoryservices_unsupported = False
 
     @property
     def ds(self) -> _PublicStateMap:
@@ -1863,7 +1868,9 @@ class TrueNASState:
     async def get_directoryservices(self) -> _EndpointMap:
         """Refresh and return directory-service status (AD/LDAP/IPA).
 
-        Uses the unified ``directoryservices`` API (TrueNAS 25.04+):
+        Uses the unified ``directoryservices`` API, which is not available on
+        every supported release (the API docs list its methods from TrueNAS
+        25.10 on, and it was reported as missing on 25.04):
         ``directoryservices.config`` carries the service type/domain/options,
         ``directoryservices.status`` carries the live state (HEALTHY/FAULTED/
         ...). Both are merged into a single source row before normalizing,
@@ -1871,12 +1878,28 @@ class TrueNASState:
         the API). Returns an empty map when no directory service is
         configured/enabled -- querying "status" would be meaningless then.
 
+        A release without ``directoryservices.config`` is treated like "not
+        configured": the result is an empty map, ``"directoryservices"`` stays
+        out of :attr:`stale_endpoints` (unsupported is not a stale value) and
+        the first occurrence is logged once at DEBUG. The call is still tried
+        on every poll, so an upgrade to a release that has the method is
+        picked up without reconnecting. A directory service configured on
+        such a release is therefore not reported at all. Any other call
+        error, and a missing
+        ``directoryservices.status`` once the config exists, is raised.
+
         Unlike the coordinator method this replaces, gating on whether the
         feature is "monitored" is an HA options-flow concern for the caller,
         not TrueNAS normalization -- this always queries and normalizes.
         """
         async with self._lock:
-            config = await self._client.call("directoryservices.config")
+            try:
+                config = await self._client.call("directoryservices.config")
+            except TrueNASCallError as err:
+                if not is_method_not_found(err):
+                    raise
+                return self._note_directoryservices_unsupported(err)
+            self._directoryservices_unsupported = False
             if not isinstance(config, dict):
                 # Malformed/failed config refresh: keep the last known
                 # snapshot instead of dropping it like a legitimate
@@ -1945,6 +1968,25 @@ class TrueNASState:
             for vals in self._ds["directoryservices"].values():
                 vals["healthy"] = vals.get("status") == "HEALTHY"
             return self._ds["directoryservices"]
+
+    def _note_directoryservices_unsupported(
+        self, err: TrueNASCallError
+    ) -> _EndpointMap:
+        """Treat a missing ``directoryservices.config`` as "not configured"."""
+        if not self._directoryservices_unsupported:
+            self._directoryservices_unsupported = True
+            _LOGGER.debug(
+                "'directoryservices.config' is not available on this TrueNAS "
+                "release (%s); reporting no directory service",
+                err,
+            )
+        self._ds["directoryservices"] = {}
+        # Nothing was fetched this poll, so there is no stale value to report.
+        # Silent on purpose, like the disabled/unconfigured branch: no
+        # "recovered" line for a flag that only an unsupported poll clears.
+        self._fallback_failing.pop(_KEY_DIRECTORYSERVICES_CONFIG, None)
+        self._fallback_failing.pop(_KEY_DIRECTORYSERVICES_STATUS, None)
+        return self._ds["directoryservices"]
 
     async def get_alerts(self) -> _AlertsMap:
         """Refresh and return aggregated alert counters (``alert.list``).

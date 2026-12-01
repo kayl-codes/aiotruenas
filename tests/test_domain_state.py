@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import itertools
 import logging
 from datetime import UTC, datetime
@@ -11,7 +12,7 @@ from typing import Any
 import pytest
 from fake_server import FakeTrueNASServer
 
-from aiotruenas import TrueNASClient, TrueNASError, TrueNASState
+from aiotruenas import TrueNASCallError, TrueNASClient, TrueNASError, TrueNASState
 from aiotruenas.domain import state as state_module
 
 API_KEY = "1-valid-key"
@@ -2066,6 +2067,232 @@ async def test_get_directoryservices_logs_warning_when_status_is_malformed(
     assert len(warnings) == 1
     assert "directoryservices.status" in warnings[0].getMessage()
     assert len(recoveries) == 1
+
+
+_DS_LDAP_CONFIG = {"id": 1, "service_type": "LDAP", "enable": True}
+#: As TrueNAS 25.10.8 answers an unknown method: -32601, no data/errname.
+_DS_CODE_ONLY = {"error": {"code": -32601, "message": "Method does not exist"}}
+#: Only the errname says "no such method"; the code is a generic one.
+_DS_ERRNAME_ONLY = {
+    "error": {
+        "code": -32603,
+        "message": "Method does not exist",
+        "data": {"error": 22, "errname": "ENOMETHOD", "reason": None},
+    }
+}
+_DS_EACCES = {
+    "error": {
+        "code": -32603,
+        "message": "Not authorized",
+        "data": {"error": 13, "errname": "EACCES", "reason": None},
+    }
+}
+_DS_NOT_AVAILABLE = "not available on this TrueNAS release"
+
+
+def _ds_state_records(
+    caplog: pytest.LogCaptureFixture, level: int
+) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.name == "aiotruenas.domain.state" and r.levelno == level
+    ]
+
+
+def _ds_state_problems(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """WARNING/ERROR records of the state module (the client's own connection
+    teardown warning is not what these tests are about).
+    """
+    return [
+        r
+        for r in caplog.records
+        if r.name == "aiotruenas.domain.state" and r.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.parametrize("missing", [_DS_CODE_ONLY, _DS_ERRNAME_ONLY])
+async def test_get_directoryservices_returns_empty_when_method_is_missing(
+    missing: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A TrueNAS without ``directoryservices.config`` (reported on 25.04) is
+    "not configured": no raise, no warning, and not a stale value.
+    """
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"directoryservices.config": missing},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                result = await state.get_directoryservices()
+
+    assert result == {}
+    assert result is state.ds["directoryservices"]
+    assert "directoryservices" not in state.stale_endpoints
+    assert not _ds_state_problems(caplog)
+
+
+@pytest.mark.parametrize(
+    ("other_error", "code", "errname"),
+    [
+        (_DS_EACCES, -32603, "EACCES"),
+        # Neither -32601 nor an errname: must not count as "method missing".
+        ({"error": {"code": -32603, "message": "Internal error"}}, -32603, None),
+    ],
+)
+async def test_get_directoryservices_reraises_other_call_errors(
+    other_error: dict[str, Any], code: int, errname: str | None
+) -> None:
+    """EACCES and friends stay visible, and the previous snapshot survives."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "directoryservices.config": _DS_LDAP_CONFIG,
+            "directoryservices.status": {"status": "HEALTHY"},
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            await state.get_directoryservices()
+            previous = state.ds["directoryservices"]
+            snapshot = copy.deepcopy(previous)
+
+            server.responses["directoryservices.config"] = other_error
+            with pytest.raises(TrueNASCallError) as excinfo:
+                await state.get_directoryservices()
+
+    assert excinfo.value.code == code
+    assert excinfo.value.errname == errname
+    assert state.ds["directoryservices"] is previous
+    assert state.ds["directoryservices"] == snapshot
+    assert snapshot[1]["healthy"] is True
+    assert "directoryservices" not in state.stale_endpoints
+
+
+@pytest.mark.parametrize("broken_key", ["config", "status"])
+async def test_get_directoryservices_method_gone_clears_data_and_failing_flags(
+    broken_key: str,
+) -> None:
+    """Data first, then the method disappears: the map is emptied and a
+    failing flag left by a malformed response does not keep it stale.
+    """
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "directoryservices.config": _DS_LDAP_CONFIG,
+            "directoryservices.status": {"status": "HEALTHY"},
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            assert (await state.get_directoryservices())[1]["healthy"] is True
+
+            server.responses[f"directoryservices.{broken_key}"] = None
+            await state.get_directoryservices()
+            assert "directoryservices" in state.stale_endpoints
+
+            server.responses["directoryservices.config"] = _DS_CODE_ONLY
+            result = await state.get_directoryservices()
+
+    assert result == {}
+    assert result is state.ds["directoryservices"]
+    assert "directoryservices" not in state.stale_endpoints
+
+
+async def test_get_directoryservices_missing_method_logs_once_but_retries(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One DEBUG line, no WARNING/ERROR -- yet every poll tries the call."""
+    calls: list[str] = []
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "directoryservices.config": _recording(
+                calls, "directoryservices.config", _DS_CODE_ONLY
+            )
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_directoryservices()
+                await state.get_directoryservices()
+
+    assert calls == ["directoryservices.config"] * 2
+    debug = _ds_state_records(caplog, logging.DEBUG)
+    assert [r for r in debug if _DS_NOT_AVAILABLE in r.getMessage()]
+    assert len(debug) == 1
+    assert not _ds_state_problems(caplog)
+
+
+async def test_get_directoryservices_picks_up_method_after_upgrade(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The "unsupported" state is not remembered: once the method answers it
+    is used again, and the DEBUG line re-arms for a later disappearance.
+    """
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"directoryservices.config": _DS_CODE_ONLY},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                assert await state.get_directoryservices() == {}
+
+                server.responses["directoryservices.config"] = _DS_LDAP_CONFIG
+                server.responses["directoryservices.status"] = {"status": "HEALTHY"}
+                upgraded = await state.get_directoryservices()
+                assert upgraded[1]["type"] == "LDAP"
+                assert upgraded[1]["healthy"] is True
+                assert "directoryservices" not in state.stale_endpoints
+
+                server.responses["directoryservices.config"] = _DS_CODE_ONLY
+                assert await state.get_directoryservices() == {}
+
+    not_available = [
+        r
+        for r in _ds_state_records(caplog, logging.DEBUG)
+        if _DS_NOT_AVAILABLE in r.getMessage()
+    ]
+    assert len(not_available) == 2
+
+
+@pytest.mark.parametrize("missing", [_DS_CODE_ONLY, _DS_ERRNAME_ONLY])
+async def test_get_directoryservices_missing_status_method_is_raised(
+    missing: dict[str, Any],
+) -> None:
+    """Only ``directoryservices.config`` is optional: with a config in place,
+    a missing ``directoryservices.status`` is a real error and the previous
+    snapshot stays untouched.
+    """
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "directoryservices.config": _DS_LDAP_CONFIG,
+            "directoryservices.status": {"status": "HEALTHY"},
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            await state.get_directoryservices()
+            previous = state.ds["directoryservices"]
+            snapshot = copy.deepcopy(previous)
+
+            server.responses["directoryservices.status"] = missing
+            with pytest.raises(TrueNASCallError):
+                await state.get_directoryservices()
+
+    assert state.ds["directoryservices"] is previous
+    assert state.ds["directoryservices"] == snapshot
+    assert "directoryservices" not in state.stale_endpoints
 
 
 async def test_get_alerts_excludes_dismissed_and_aggregates_by_level() -> None:

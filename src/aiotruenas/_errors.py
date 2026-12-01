@@ -30,6 +30,8 @@ from .exceptions import (
 
 _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _AUTH_REJECTED_STATUS_CODES = {401, 403}
+_JSONRPC_METHOD_NOT_FOUND = -32601
+_ERRNAME_NO_METHOD = "ENOMETHOD"
 
 
 def _status_code(exc: BaseException) -> int | None:
@@ -114,6 +116,18 @@ def classify_connect_exception(exc: Exception) -> TrueNASConnectionError:
         if error is not None:
             return error
     return TrueNASUnknownError(str(exc) or type(exc).__name__)
+
+
+def is_method_not_found(error: TrueNASCallError) -> bool:
+    """Whether TrueNAS answered that the called method does not exist.
+
+    Real servers answer an unknown method with JSON-RPC ``-32601`` and no
+    ``data``/``errname`` (measured on 25.10.8), so the ``ENOMETHOD`` errname
+    alone would never match.
+    """
+    return (
+        error.errname == _ERRNAME_NO_METHOD or error.code == _JSONRPC_METHOD_NOT_FOUND
+    )
 
 
 def build_call_error(error: Any) -> TrueNASCallError:
