@@ -7853,3 +7853,72 @@ async def test_primary_query_log_lines_survive_a_percent_in_the_method_name(
     level = logging.DEBUG if usable else logging.WARNING
     needle = f"{method!r} recovered" if usable else f"Malformed {method!r} response"
     assert len(_graph_messages(caplog, level, needle)) == 1
+
+
+async def test_ups_graph_without_a_reading_logs_one_escaped_line_and_survives(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The graph payload is server data: a newline in it stays on one log
+    line, and a payload nested past the recursion limit keeps its record."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    forged = [{"name": "upscharge", "identifier": "x\nFORGED entry"}]
+    nested = [
+        {
+            "name": "upscharge",
+            "identifier": "x",
+            "more": _nested_beyond_the_recursion_limit(),
+        }
+    ]
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        assert state._apply_ups_graph_result("upscharge", forged) is None
+        assert state._apply_ups_graph_result("upscharge", nested) is None
+
+    first, second = _state_log_messages(caplog, logging.DEBUG, "no usable reading")
+    _assert_single_escaped_line(first)
+    assert "<unrepresentable list: RecursionError>" in second
+
+
+async def test_disk_temp_graph_without_a_reading_logs_one_escaped_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "disk.query": [_DISK_SDA],
+            "reporting.netdata_graphs": [{"name": "disktemp"}],
+            "reporting.netdata_graph": [{"identifier": "sda\nFORGED entry"}],
+            "disk.temperatures": {"sda": 42.5},
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_disk()
+
+    (message,) = _state_log_messages(caplog, logging.DEBUG, "no usable reading")
+    _assert_single_escaped_line(message)
+
+
+async def test_disk_temp_graph_without_a_reading_survives_a_payload_without_a_repr(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A graph payload nested past the recursion limit cannot be sent as
+    JSON, so the client's answers are replaced; the record must survive."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._disk_temp_graph = "disktemp"
+    graph = [{"identifier": "sda", "more": _nested_beyond_the_recursion_limit()}]
+
+    async def call(method: str, params: list | None = None, **kwargs: Any) -> Any:
+        return graph
+
+    monkeypatch.setattr(client, "call", call)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        assert await state._disk_temps_from_netdata() is None
+
+    (message,) = _state_log_messages(caplog, logging.DEBUG, "no usable reading")
+    assert "<unrepresentable list: RecursionError>" in message

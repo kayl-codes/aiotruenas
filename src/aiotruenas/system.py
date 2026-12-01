@@ -24,6 +24,7 @@ from logging import getLogger
 from types import MappingProxyType
 from typing import Any
 
+from ._logtext import LazyRepr
 from .client import TrueNASClient
 from .domain._helpers import _is_virtual_machine
 from .exceptions import (
@@ -356,7 +357,9 @@ def _primary_error(errors: list[tuple[str, TrueNASError]]) -> TrueNASError:
     )
     for other_graph, other in errors:
         if other is not error:
-            _LOGGER.debug("netdata graph '%s' also failed: %r", other_graph, other)
+            _LOGGER.debug(
+                "netdata graph '%s' also failed: %s", other_graph, LazyRepr(other)
+            )
     error.add_note(f"while fetching netdata graph '{graph}'")
     return error
 
@@ -379,7 +382,7 @@ def _reportable_failures(
     fatal: list[tuple[str, TrueNASError]] = []
     for graph, err in errors:
         if isinstance(err, _PER_GRAPH_ERRORS):
-            _LOGGER.debug("netdata graph '%s' failed: %r", graph, err)
+            _LOGGER.debug("netdata graph '%s' failed: %s", graph, LazyRepr(err))
         else:
             fatal.append((graph, err))
     if fatal:
@@ -437,12 +440,12 @@ class TrueNASSystem:
             else:
                 interfaces[interface.id] = interface
         if skipped:
+            # The entries are server payloads, nested ones included.
             _LOGGER.warning(
-                "Skipped %d '%s' entries without a usable id: %.*r",
+                "Skipped %d '%s' entries without a usable id: %s",
                 len(skipped),
                 _INTERFACE_QUERY_METHOD,
-                _LOG_REPR_MAX,
-                skipped,
+                LazyRepr(skipped, limit=_LOG_REPR_MAX),
             )
         return interfaces
 
@@ -536,7 +539,7 @@ class TrueNASSystem:
                 _LOGGER.debug(
                     "Optional netdata graph '%s' not available on server: %s",
                     graph,
-                    result,
+                    LazyRepr(result),
                 )
             elif isinstance(result, TrueNASError):
                 errors.append((graph, result))

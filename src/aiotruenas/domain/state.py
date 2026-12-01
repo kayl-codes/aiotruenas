@@ -25,6 +25,7 @@ from logging import getLogger
 from typing import Any, TypedDict, cast
 
 from .._errors import is_method_not_found
+from .._logtext import LazyRepr
 from ..client import TrueNASClient
 from ..exceptions import TrueNASCallError, TrueNASError
 from ._helpers import (
@@ -497,41 +498,6 @@ _WARNED_ALERT_LEVELS_MAX = 64
 _ALERT_LEVEL_REPR_MAX = 100
 
 
-def _log_repr(value: object) -> str:
-    """``repr(value)`` for a log line; an ``Exception`` from it is swallowed.
-
-    Logging formats a record's arguments inside its own error handling, so a
-    value whose ``repr()`` fails (a payload nested deeper than the recursion
-    limit, a ``__repr__`` that raises) only costs that one record. A caller
-    that builds the text itself, before logging, has to keep that property:
-    an exception here would abort the refresh that was only reporting a
-    failure. For a value that is not a scalar (a list or dict from the
-    server, not a dict key), a ``%r`` argument loses its whole record the
-    same way, so pass ``_LazyRepr(value)`` as a ``%s`` argument instead.
-    """
-    try:
-        return repr(value)
-    except Exception as err:
-        # Whatever went wrong, the failure being reported must still be recorded.
-        # Only class names go into the text: the error's own message can carry
-        # remote text again.
-        return f"<unrepresentable {type(value).__qualname__}: {type(err).__name__}>"
-
-
-class _LazyRepr:
-    """A server value for a ``%s`` log argument, turned into text by ``_log_repr``
-    only when logging formats the record. A record that is not emitted (its
-    level is disabled) costs no traversal of a large or nested value."""
-
-    __slots__ = ("_value",)
-
-    def __init__(self, value: object) -> None:
-        self._value = value
-
-    def __str__(self) -> str:
-        return _log_repr(self._value)
-
-
 def _alert_level(alert: dict[str, Any]) -> str:
     """Return the alert's level, or _ALERT_LEVEL_UNKNOWN if missing/unknown.
 
@@ -553,7 +519,7 @@ def _alert_level(alert: dict[str, Any]) -> str:
     # it can be a list or dict nested past the recursion limit. It becomes text
     # only when the record is emitted: a repeat (logged on every poll) costs
     # nothing while DEBUG is off.
-    uuid = _LazyRepr(alert.get("uuid"))
+    uuid = LazyRepr(alert.get("uuid"))
     if key in _WARNED_ALERT_LEVELS or (
         len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX
     ):
@@ -1424,7 +1390,7 @@ class TrueNASState:
                     "'%s' UPS netdata graph returned no usable reading this "
                     "poll (keeping previous value, if any): %s",
                     graph_name,
-                    result,
+                    LazyRepr(result),
                 )
                 return None
             self._note_fallback_outcome(
@@ -2023,8 +1989,8 @@ class TrueNASState:
             _LOGGER.debug(
                 "'directoryservices.config' is not available on this TrueNAS "
                 "release (code=%s, errname=%s); reporting no directory service",
-                _LazyRepr(err.code),
-                _LazyRepr(err.errname),
+                LazyRepr(err.code),
+                LazyRepr(err.errname),
             )
         self._ds["directoryservices"] = {}
         # Nothing was fetched this poll, so there is no stale value to report.
@@ -2190,7 +2156,7 @@ class TrueNASState:
         _LOGGER.info(
             "'smb.status' was refused (%s); it needs an API key with the "
             "FULL_ADMIN role, so the SMB connection count is no longer queried",
-            _LazyRepr(err),
+            LazyRepr(err),
         )
         return True
 
@@ -2471,7 +2437,7 @@ class TrueNASState:
             _LOGGER.debug(
                 "Disk-temp netdata graph returned no usable reading this "
                 "poll (falling back to 'disk.temperatures'): %s",
-                graph_data,
+                LazyRepr(graph_data),
             )
             return None
         self._note_fallback_outcome(
@@ -2530,7 +2496,7 @@ class TrueNASState:
                 # malformed payload): log its repr so a newline or control
                 # character in it cannot forge log entries. Text is made when
                 # the record is emitted, so a disabled level costs nothing.
-                reason_text = _LazyRepr(reason)
+                reason_text = LazyRepr(reason)
                 if warning:
                     _LOGGER.warning(warning, *args, reason_text)
                 else:
@@ -2659,7 +2625,7 @@ class TrueNASState:
             else:
                 _LOGGER.debug(
                     "Invalid temperature value %s for disk uid=%r",
-                    _LazyRepr(matched),
+                    LazyRepr(matched),
                     uid,
                 )
 

@@ -16,6 +16,7 @@ from websockets.frames import Frame
 from websockets.protocol import State
 
 from ._errors import build_call_error, classify_connect_exception, is_method_not_found
+from ._logtext import LazyRepr
 from .exceptions import (
     TrueNASAuthenticationError,
     TrueNASCallError,
@@ -501,8 +502,10 @@ class TrueNASClient:
         lost connection raises like the login does.
         """
         response = await self._request_before_reader(ws, _AUTH_ME, [], what=_AUTH_ME)
+        reason: object
         if response.get(_KEY_ERROR):
-            reason = str(build_call_error(response[_KEY_ERROR]))
+            # The error carries the server's message: log it as a repr.
+            reason = LazyRepr(build_call_error(response[_KEY_ERROR]))
         else:
             result = response.get(_KEY_RESULT)
             owner = result.get("pw_name") if isinstance(result, dict) else None
@@ -541,7 +544,8 @@ class TrueNASClient:
             "TrueNAS %s: could not enable private methods (%s); private "
             "methods still work, but TrueNAS logs a warning for each call",
             self._host,
-            err,
+            # A rejected call carries the server's message: log it as a repr.
+            LazyRepr(err),
         )
 
     async def _read_loop(self, ws: ClientConnection) -> None:
@@ -582,10 +586,12 @@ class TrueNASClient:
             reason = getattr(getattr(exc, "code", None), "name", None) or getattr(
                 exc, "reason", None
             )
+            # The server chooses the close reason, so it is logged as a repr.
+            detail = reason or str(exc)
             _LOGGER.warning(
                 "TrueNAS websocket connection closed (%s): %s",
                 exc.__class__.__name__,
-                reason or str(exc) or "no reason provided",
+                LazyRepr(detail) if detail else "no reason provided",
             )
             return None, exc
         except Exception as exc:  # noqa: BLE001

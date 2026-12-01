@@ -8,13 +8,16 @@ import json
 import logging
 import socket
 import ssl
+import sys
 from collections.abc import Callable
+from typing import cast
 
 import pytest
 import trustme
 from fake_server import NO_RESULT, FakeTrueNASServer, RawEnvelope
 from websockets.asyncio.client import ClientConnection
-from websockets.frames import Frame, Opcode
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close, Frame, Opcode
 from websockets.protocol import State
 
 from aiotruenas import (
@@ -2779,3 +2782,141 @@ async def test_private_methods_option_without_result_is_not_fatal(caplog) -> Non
     ]
     assert [r.levelno for r in failures] == [logging.WARNING, logging.DEBUG]
     assert all("has no result" in r.message for r in failures)
+
+
+# --- remote text in the client's log lines -------------------------------
+
+_FORGED = "boom\nFORGED entry"
+_FORGED_ERROR = {"error": {"code": -32001, "message": _FORGED}}
+
+
+def _assert_one_escaped_line(message: str) -> None:
+    """The remote text is still readable, but as one line: its newline is
+    escaped, so it cannot start a forged log entry."""
+    assert "\n" not in message
+    assert "\\n" in message
+    assert "FORGED" in message
+
+
+async def test_auth_me_error_message_is_logged_as_one_escaped_line(caplog) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"auth.me": _FORGED_ERROR}
+    ) as server:
+        client = make_client(server)
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.connect()
+            await client.close()
+    records = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert len(records) == 1
+    _assert_one_escaped_line(records[0].getMessage())
+
+
+async def test_private_methods_failure_message_is_logged_as_one_escaped_line(
+    caplog,
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"core.set_options": _FORGED_ERROR}
+    ) as server:
+        client = make_client(server)
+        client._private_methods = True  # as enable_private_methods() leaves it
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.connect()
+            await client.close()
+    failures = [
+        r for r in caplog.records if "could not enable private methods" in r.message
+    ]
+    assert [r.levelno for r in failures] == [logging.WARNING]
+    _assert_one_escaped_line(failures[0].getMessage())
+
+
+class _ClosedWebSocket:
+    """Stands in for a connection whose ``recv()`` reports a server close."""
+
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+
+    async def recv(self) -> str:
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            ConnectionClosedError(Close(1011, _FORGED), None), id="close-frame-reason"
+        ),
+        pytest.param(OSError(_FORGED), id="os-error-text"),
+    ],
+)
+async def test_close_reason_is_logged_as_one_escaped_line(
+    error: BaseException, caplog
+) -> None:
+    ws = cast(ClientConnection, _ClosedWebSocket(error))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        message, cause = await TrueNASClient._receive_message(ws)
+    assert message is None
+    assert cause is error
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    _assert_one_escaped_line(records[0].getMessage())
+
+
+async def test_close_without_a_reason_still_says_so(caplog) -> None:
+    ws = cast(ClientConnection, _ClosedWebSocket(OSError()))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await TrueNASClient._receive_message(ws)
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert "no reason provided" in records[0].getMessage()
+
+
+def _nested_beyond_the_recursion_limit() -> list:
+    value: list = []
+    for _ in range(sys.getrecursionlimit() * 100):
+        value = [value]
+    return value
+
+
+async def test_auth_me_error_without_a_repr_keeps_the_login_and_the_record(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """The error's message is server data of any shape: one nested past the
+    recursion limit has no repr, and must neither fail the login nor cost
+    the DEBUG record that explains the missing owner."""
+    client = TrueNASClient("nas.invalid", API_KEY)
+    reply = {"error": {"code": -32001, "message": _nested_beyond_the_recursion_limit()}}
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return reply
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        owner = await client._fetch_key_owner(cast(ClientConnection, object()))
+    assert owner is None
+    (record,) = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert "<unrepresentable TrueNASCallError: RecursionError>" in record.getMessage()
+
+
+class _ErrorWithoutRepr(TrueNASCallError):
+    def __repr__(self) -> str:
+        raise ValueError("no repr")
+
+
+def test_private_methods_failure_without_a_repr_keeps_the_record(caplog) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        client._log_private_methods_failure(_ErrorWithoutRepr(_FORGED))
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert "<unrepresentable _ErrorWithoutRepr: ValueError>" in record.getMessage()
+
+
+async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:
+    """A close without a frame has no reason, but its code has a name (1006):
+    that is logged, not "no reason provided"."""
+    error = ConnectionClosedError(None, None)
+    ws = cast(ClientConnection, _ClosedWebSocket(error))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await TrueNASClient._receive_message(ws)
+    (record,) = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage().endswith(": 'ABNORMAL_CLOSURE'")

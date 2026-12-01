@@ -76,7 +76,8 @@ def human_date_to_utc(date_str: Any) -> datetime | None:
     try:
         return datetime.strptime(date_str, "%a %b %d %H:%M:%S %Y").replace(tzinfo=UTC)
     except (ValueError, AttributeError):
-        _LOGGER.debug("Failed to parse certificate date: %s", date_str)
+        # A string from the server: repr keeps a newline in it on one log line.
+        _LOGGER.debug("Failed to parse certificate date: %r", date_str)
         return None
 
 
