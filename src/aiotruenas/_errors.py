@@ -13,6 +13,7 @@ from typing import Any
 
 from websockets.exceptions import InvalidStatus
 
+from ._logtext import LazyRepr
 from .exceptions import (
     TrueNASCallError,
     TrueNASCertificateVerificationError,
@@ -32,6 +33,8 @@ _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _AUTH_REJECTED_STATUS_CODES = {401, 403}
 _JSONRPC_METHOD_NOT_FOUND = -32601
 _ERRNAME_NO_METHOD = "ENOMETHOD"
+_DEFAULT_ERROR_TEXT = "TrueNAS returned an RPC error"
+ERROR_LOG_LIMIT = 500
 
 
 def _status_code(exc: BaseException) -> int | None:
@@ -130,6 +133,25 @@ def is_method_not_found(error: TrueNASCallError) -> bool:
     )
 
 
+def error_for_log(error: Any) -> LazyRepr:
+    """The part of a JSON-RPC ``error`` object worth logging, as a log argument.
+
+    A dict error is cut down to what `build_call_error` would use as the text
+    (``data.reason``, else ``message``): the rest (``data.trace`` with the
+    server's frames, ``extra``) can be large or internal and does not belong
+    in a local log. Any other shape is logged as it is. Either way the value
+    is turned into a bounded ``repr`` only when logging formats the record,
+    and no exception is built from it (``str()`` of a deeply nested list
+    would raise).
+    """
+    if not isinstance(error, dict):
+        return LazyRepr(error, limit=ERROR_LOG_LIMIT)
+    data = error.get("data")
+    reason = data.get("reason") if isinstance(data, dict) else None
+    text = reason or error.get("message") or _DEFAULT_ERROR_TEXT
+    return LazyRepr(text, limit=ERROR_LOG_LIMIT)
+
+
 def build_call_error(error: Any) -> TrueNASCallError:
     """Build a `TrueNASCallError` from a JSON-RPC ``error`` object."""
     if not isinstance(error, dict):
@@ -143,5 +165,5 @@ def build_call_error(error: Any) -> TrueNASCallError:
         errname = data.get("errname")
         reason = data.get("reason")
 
-    text = reason or message or "TrueNAS returned an RPC error"
+    text = reason or message or _DEFAULT_ERROR_TEXT
     return TrueNASCallError(text, code=code, errname=errname, reason=reason, data=data)

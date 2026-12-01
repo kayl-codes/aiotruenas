@@ -15,14 +15,20 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 from websockets.frames import Frame
 from websockets.protocol import State
 
-from ._errors import build_call_error, classify_connect_exception, is_method_not_found
+from ._errors import (
+    ERROR_LOG_LIMIT,
+    build_call_error,
+    classify_connect_exception,
+    error_for_log,
+    is_method_not_found,
+)
+from ._logtext import LazyRepr
 from .exceptions import (
     TrueNASAuthenticationError,
     TrueNASCallError,
     TrueNASCallTimeoutError,
     TrueNASConnectionClosedError,
     TrueNASConnectionError,
-    TrueNASError,
     TrueNASMalformedResponseError,
 )
 
@@ -501,8 +507,12 @@ class TrueNASClient:
         lost connection raises like the login does.
         """
         response = await self._request_before_reader(ws, _AUTH_ME, [], what=_AUTH_ME)
+        reason: object
         if response.get(_KEY_ERROR):
-            reason = str(build_call_error(response[_KEY_ERROR]))
+            # The error is server data of any shape: log its reason as a repr,
+            # without first building an exception from it (``str()`` of a
+            # deeply nested list would raise and abort the login).
+            reason = error_for_log(response[_KEY_ERROR])
         else:
             result = response.get(_KEY_RESULT)
             owner = result.get("pw_name") if isinstance(result, dict) else None
@@ -525,16 +535,22 @@ class TrueNASClient:
             ws, _SET_OPTIONS, [_PRIVATE_METHODS_OPTION], what=_SET_OPTIONS
         )
         if response.get(_KEY_ERROR):
-            self._log_private_methods_failure(build_call_error(response[_KEY_ERROR]))
+            self._log_private_methods_failure(error_for_log(response[_KEY_ERROR]))
         elif _KEY_RESULT not in response:
             self._log_private_methods_failure(
-                TrueNASMalformedResponseError(
-                    f"response for {_SET_OPTIONS!r} has no result"
+                LazyRepr(
+                    TrueNASMalformedResponseError(
+                        f"response for {_SET_OPTIONS!r} has no result"
+                    )
                 )
             )
 
-    def _log_private_methods_failure(self, err: TrueNASError) -> None:
-        """Log a rejected ``core.set_options`` once as a warning, then at DEBUG."""
+    def _log_private_methods_failure(self, err: LazyRepr) -> None:
+        """Log a rejected ``core.set_options`` once as a warning, then at DEBUG.
+
+        ``err`` is the server's error reason (`error_for_log`) or an exception
+        the client built, wrapped in `LazyRepr`. It is only logged.
+        """
         log = _LOGGER.debug if self._private_methods_warned else _LOGGER.warning
         self._private_methods_warned = True
         log(
@@ -582,10 +598,12 @@ class TrueNASClient:
             reason = getattr(getattr(exc, "code", None), "name", None) or getattr(
                 exc, "reason", None
             )
+            # The server chooses the close reason, so it is logged as a repr.
+            detail = reason or str(exc)
             _LOGGER.warning(
                 "TrueNAS websocket connection closed (%s): %s",
                 exc.__class__.__name__,
-                reason or str(exc) or "no reason provided",
+                LazyRepr(detail) if detail else "no reason provided",
             )
             return None, exc
         except Exception as exc:  # noqa: BLE001
@@ -813,7 +831,7 @@ class TrueNASClient:
                     _SET_OPTIONS, [_PRIVATE_METHODS_OPTION], expected_ws=ws
                 )
             except (TrueNASCallError, TrueNASMalformedResponseError) as err:
-                self._log_private_methods_failure(err)
+                self._log_private_methods_failure(LazyRepr(err, limit=ERROR_LOG_LIMIT))
             # Not reached if cancelled, timed out or the connection was lost:
             # the next call on this connection sends it again.
             if self._ws is ws:

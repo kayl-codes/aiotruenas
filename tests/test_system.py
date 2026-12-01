@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -27,6 +28,7 @@ from aiotruenas import (
     TrueNASMalformedResponseError,
     TrueNASSystem,
 )
+from aiotruenas import system as system_module
 
 API_KEY = "1-valid-key"
 NETDATA = "reporting.netdata_graph"
@@ -1297,3 +1299,224 @@ def test_system_stats_copies_failed_graphs() -> None:
     assert set(stats.failed_graphs) == {"cpu"}
     with pytest.raises(TypeError):
         stats.failed_graphs["arcsize"] = source["cpu"]  # type: ignore[index]
+
+
+# --- remote text in the system layer's log lines -------------------------
+
+_FORGED = "boom\nFORGED entry"
+_ENOENT = "ENOENT"
+
+
+def _system_messages(
+    caplog: pytest.LogCaptureFixture, level: int, needle: str
+) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "aiotruenas.system"
+        and r.levelno == level
+        and needle in r.getMessage()
+    ]
+
+
+def _assert_one_escaped_line(message: str) -> None:
+    """The remote text is still readable, but as one line: its newline is
+    escaped, so it cannot start a forged log entry."""
+    assert "\n" not in message
+    assert "\\n" in message
+    assert "FORGED" in message
+
+
+def _nested_beyond_the_recursion_limit() -> list[Any]:
+    value: list[Any] = []
+    for _ in range(sys.getrecursionlimit() * 100):
+        value = [value]
+    return value
+
+
+class _CountingError(TrueNASCallError):
+    """Counts how often it is turned into text by ``repr``."""
+
+    def __init__(self, message: str, *, errname: str | None = None) -> None:
+        super().__init__(message, errname=errname)
+        self.reprs = 0
+
+    def __repr__(self) -> str:
+        self.reprs += 1
+        return "CountingError()"
+
+
+def _outcomes_for(graph: str, error: TrueNASError, needle: str) -> dict[str, Any]:
+    """All graphs fine except ``graph``; "also failed" needs a first, different
+    error (``cpu``) that gets raised, so ``graph`` is only logged."""
+    outcomes: dict[str, Any] = dict(_GRAPHS)
+    if needle == "also failed":
+        outcomes["cpu"] = TrueNASCallError("first", errname="EFAULT")
+    outcomes[graph] = error
+    return outcomes
+
+
+async def _stats_with(
+    outcomes: dict[str, Any], *, partial: bool
+) -> SystemStats | TrueNASError:
+    system = TrueNASSystem(cast(TrueNASClient, _StubClient(outcomes)))
+    try:
+        return await system.get_system_stats(partial=partial)
+    except TrueNASError as err:
+        return err
+
+
+@pytest.mark.parametrize(
+    ("graph", "error", "partial", "needle", "level"),
+    [
+        pytest.param(
+            "memory",
+            TrueNASCallError(_FORGED, errname="EFAULT"),
+            False,
+            "also failed",
+            logging.DEBUG,
+            id="also-failed",
+        ),
+        pytest.param(
+            "memory",
+            TrueNASCallError(_FORGED, errname="EFAULT"),
+            True,
+            "'memory' failed",
+            logging.DEBUG,
+            id="failed-in-partial-mode",
+        ),
+        pytest.param(
+            "cputemp",
+            TrueNASCallError(_FORGED, errname=_ENOENT),
+            False,
+            "not available on server",
+            logging.DEBUG,
+            id="optional-graph-absent",
+        ),
+    ],
+)
+async def test_netdata_graph_error_is_logged_as_one_escaped_line(
+    graph: str,
+    error: TrueNASError,
+    partial: bool,
+    needle: str,
+    level: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    outcomes = _outcomes_for(graph, error, needle)
+    caplog.set_level(logging.DEBUG, logger="aiotruenas.system")
+    await _stats_with(outcomes, partial=partial)
+    (message,) = _system_messages(caplog, level, needle)
+    _assert_one_escaped_line(message)
+
+
+@pytest.mark.parametrize(
+    ("graph", "errname", "partial", "needle"),
+    [
+        ("memory", "EFAULT", False, "also failed"),
+        ("memory", "EFAULT", True, "'memory' failed"),
+        ("cputemp", _ENOENT, False, "not available on server"),
+    ],
+    ids=["also-failed", "failed-in-partial-mode", "optional-graph-absent"],
+)
+async def test_netdata_graph_error_is_formatted_only_when_logged(
+    graph: str,
+    errname: str,
+    partial: bool,
+    needle: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A DEBUG line that is not emitted costs no traversal of the error."""
+    error = _CountingError(_FORGED, errname=errname)
+    outcomes = _outcomes_for(graph, error, needle)
+
+    caplog.set_level(logging.INFO, logger="aiotruenas.system")
+    await _stats_with(outcomes, partial=partial)
+    assert error.reprs == 0
+
+    caplog.set_level(logging.DEBUG, logger="aiotruenas.system")
+    await _stats_with(outcomes, partial=partial)
+    assert error.reprs >= 1
+
+
+class _ErrorWithoutRepr(TrueNASCallError):
+    def __repr__(self) -> str:
+        raise ValueError("no repr")
+
+
+@pytest.mark.parametrize(
+    ("graph", "errname", "partial", "needle"),
+    [
+        ("memory", "EFAULT", False, "also failed"),
+        ("memory", "EFAULT", True, "'memory' failed"),
+        ("cputemp", _ENOENT, False, "not available on server"),
+    ],
+    ids=["also-failed", "failed-in-partial-mode", "optional-graph-absent"],
+)
+async def test_netdata_graph_error_without_a_repr_keeps_its_record(
+    graph: str,
+    errname: str,
+    partial: bool,
+    needle: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A graph error whose ``repr()`` fails costs neither its DEBUG record
+    nor the call that only reports it."""
+    error = _ErrorWithoutRepr(_FORGED, errname=errname)
+    outcomes = _outcomes_for(graph, error, needle)
+    caplog.set_level(logging.DEBUG, logger="aiotruenas.system")
+    await _stats_with(outcomes, partial=partial)
+    (message,) = _system_messages(caplog, logging.DEBUG, needle)
+    assert "<unrepresentable _ErrorWithoutRepr: ValueError>" in message
+
+
+class _InterfaceStub:
+    """Answers ``interface.query`` with a fixed payload."""
+
+    def __init__(self, payload: Any) -> None:
+        self._payload = payload
+
+    async def call(self, method: str, params: list[Any] | None = None) -> Any:
+        assert method == "interface.query"
+        return self._payload
+
+
+async def test_skipped_interface_entries_are_logged_as_one_escaped_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="aiotruenas.system")
+    payload = [{"id": "eno1"}, {"name": _FORGED}, _FORGED]
+    result = await _run(
+        {"interface.query": payload}, lambda s: s.get_network_interfaces()
+    )
+    assert list(result) == ["eno1"]
+    (message,) = _system_messages(caplog, logging.WARNING, "without a usable id")
+    _assert_one_escaped_line(message)
+    assert "Skipped 2" in message
+
+
+async def test_skipped_interface_entries_log_survives_an_entry_without_a_repr(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An entry nested past the recursion limit has no repr; it must cost
+    neither the warning nor the interfaces that were parsed."""
+    caplog.set_level(logging.WARNING, logger="aiotruenas.system")
+    payload = [{"id": "eno1"}, _nested_beyond_the_recursion_limit()]
+    system = TrueNASSystem(cast(TrueNASClient, _InterfaceStub(payload)))
+    result = await system.get_network_interfaces()
+    assert list(result) == ["eno1"]
+    (message,) = _system_messages(caplog, logging.WARNING, "without a usable id")
+    assert "<unrepresentable list: RecursionError>" in message
+
+
+async def test_skipped_interface_entries_log_is_cut_to_the_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="aiotruenas.system")
+    payload = [{"name": "x" * 5000}]
+    system = TrueNASSystem(cast(TrueNASClient, _InterfaceStub(payload)))
+    await system.get_network_interfaces()
+    (message,) = _system_messages(caplog, logging.WARNING, "without a usable id")
+    prefix = "Skipped 1 'interface.query' entries without a usable id: "
+    assert message.startswith(prefix)
+    assert len(message) - len(prefix) == system_module._LOG_REPR_MAX
