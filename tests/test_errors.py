@@ -9,7 +9,11 @@ import ssl
 import pytest
 from websockets.exceptions import InvalidStatus
 
-from aiotruenas._errors import build_call_error, classify_connect_exception
+from aiotruenas._errors import (
+    build_call_error,
+    classify_connect_exception,
+    is_method_not_found,
+)
 from aiotruenas.exceptions import (
     TrueNASCallError,
     TrueNASCertificateVerificationError,
@@ -108,3 +112,31 @@ def test_build_call_error_falls_back_to_message() -> None:
 def test_build_call_error_handles_non_dict_error() -> None:
     error = build_call_error("boom")
     assert str(error) == "boom"
+
+
+@pytest.mark.parametrize(
+    ("rpc_error", "expected"),
+    [
+        # As TrueNAS 25.10.8 answers an unknown method: no data, no errname.
+        ({"code": -32601, "message": "Method does not exist"}, True),
+        (
+            {
+                "code": -32000,
+                "message": "x",
+                "data": {"errname": "ENOMETHOD", "reason": None},
+            },
+            True,
+        ),
+        (
+            {
+                "code": -32603,
+                "message": "Not authorized",
+                "data": {"errname": "EACCES", "reason": None},
+            },
+            False,
+        ),
+        ({"code": -32603, "message": "Internal error"}, False),
+    ],
+)
+def test_is_method_not_found(rpc_error: dict, expected: bool) -> None:
+    assert is_method_not_found(build_call_error(rpc_error)) is expected

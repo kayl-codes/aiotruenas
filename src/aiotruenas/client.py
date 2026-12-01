@@ -16,7 +16,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 from websockets.frames import Frame
 from websockets.protocol import State
 
-from ._errors import build_call_error, classify_connect_exception
+from ._errors import build_call_error, classify_connect_exception, is_method_not_found
 from .exceptions import (
     TrueNASAuthenticationError,
     TrueNASCallError,
@@ -62,8 +62,6 @@ _LOGIN_LEGACY = "auth.login_with_api_key"
 _LOGIN_EX = "auth.login_ex"
 _AUTH_ME = "auth.me"
 _WHAT_LOGIN = "login"
-_JSONRPC_METHOD_NOT_FOUND = -32601
-_ERRNAME_NO_METHOD = "ENOMETHOD"
 #: ``auth.login_ex`` answers a failed login with a normal result whose
 #: ``response_type`` says why, not with a JSON-RPC error.
 _LOGIN_EX_SUCCESS = "SUCCESS"
@@ -166,13 +164,6 @@ def _secret_frame(rpc_id: int, method: str, params: list) -> str:
     size = min(max(_FRAME_PADDING_MIN, Frame.MAX_LOG_SIZE), _FRAME_PADDING_CAP)
     pad = " " * size
     return f'{head[:-1]}, "params": [{pad}{items}{pad}]}}'
-
-
-def _is_method_not_found(error: TrueNASCallError) -> bool:
-    """Whether TrueNAS answered that the called method does not exist."""
-    return (
-        error.errname == _ERRNAME_NO_METHOD or error.code == _JSONRPC_METHOD_NOT_FOUND
-    )
 
 
 def _check_login_ex_result(result: Any) -> None:
@@ -445,7 +436,7 @@ class TrueNASClient:
         )
         if response.get(_KEY_ERROR):
             error = build_call_error(response[_KEY_ERROR])
-            if _is_method_not_found(error):
+            if is_method_not_found(error):
                 raise TrueNASAuthenticationError(
                     f"this TrueNAS version no longer offers {_LOGIN_LEGACY!r}; "
                     "pass the username that owns the API key to log in "
