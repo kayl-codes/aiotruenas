@@ -1975,10 +1975,13 @@ class TrueNASState:
         """Treat a missing ``directoryservices.config`` as "not configured"."""
         if not self._directoryservices_unsupported:
             self._directoryservices_unsupported = True
+            # Only code and errname, as repr: the server's message text is
+            # remote input and must not reach the log unescaped.
             _LOGGER.debug(
                 "'directoryservices.config' is not available on this TrueNAS "
-                "release (%s); reporting no directory service",
-                err,
+                "release (code=%r, errname=%r); reporting no directory service",
+                err.code,
+                err.errname,
             )
         self._ds["directoryservices"] = {}
         # Nothing was fetched this poll, so there is no stale value to report.

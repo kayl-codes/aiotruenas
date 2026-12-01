@@ -2134,6 +2134,35 @@ async def test_get_directoryservices_returns_empty_when_method_is_missing(
     assert not _ds_state_problems(caplog)
 
 
+async def test_get_directoryservices_debug_log_does_not_echo_remote_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The server's message is remote input: no raw newline from it reaches
+    the DEBUG line.
+    """
+    forged = {
+        "error": {"code": -32601, "message": "Method does not exist\nFORGED entry"}
+    }
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"directoryservices.config": forged}
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_directoryservices()
+
+    messages = [
+        r.getMessage()
+        for r in _ds_state_records(caplog, logging.DEBUG)
+        if _DS_NOT_AVAILABLE in r.getMessage()
+    ]
+    assert len(messages) == 1
+    assert "\n" not in messages[0]
+    assert "FORGED" not in messages[0]
+    assert "-32601" in messages[0]
+
+
 @pytest.mark.parametrize(
     ("other_error", "code", "errname"),
     [
