@@ -32,6 +32,7 @@ from aiotruenas import (
     TrueNASHandshakeTimeoutError,
     TrueNASMalformedResponseError,
 )
+from aiotruenas._logtext import LazyRepr
 from aiotruenas.client import (
     _FRAME_PADDING_CAP,
     _LOGIN_FRAME_HEAD,
@@ -2877,16 +2878,21 @@ def _nested_beyond_the_recursion_limit() -> list:
 
 
 _NESTED_ERROR_CASES = [
-    pytest.param("dict", "<unrepresentable dict: RecursionError>", id="dict"),
+    pytest.param("dict", "<unrepresentable list: RecursionError>", id="dict-message"),
+    pytest.param("reason", "<unrepresentable list: RecursionError>", id="reason"),
     pytest.param("list", "<unrepresentable list: RecursionError>", id="list"),
 ]
 
 
 def _nested_error_reply(kind: str) -> dict:
-    """A reply whose ``error`` has no repr: a dict with a nested message, or
-    a nested list as the error itself (the non-dict shape)."""
+    """A reply whose ``error`` has no repr: a dict with a nested message or
+    reason, or a nested list as the error itself (the non-dict shape)."""
     nested = _nested_beyond_the_recursion_limit()
-    error = {"code": -32001, "message": nested} if kind == "dict" else nested
+    error: object = nested
+    if kind == "dict":
+        error = {"code": -32001, "message": nested}
+    elif kind == "reason":
+        error = {"code": -32001, "message": "m", "data": {"reason": nested}}
     return {"error": error}
 
 
@@ -2938,10 +2944,107 @@ class _ErrorWithoutRepr(TrueNASCallError):
 def test_private_methods_failure_without_a_repr_keeps_the_record(caplog) -> None:
     client = TrueNASClient("nas.invalid", API_KEY)
     with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
-        client._log_private_methods_failure(_ErrorWithoutRepr(_FORGED))
+        client._log_private_methods_failure(LazyRepr(_ErrorWithoutRepr(_FORGED)))
     (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
     assert record.levelno == logging.WARNING
     assert "<unrepresentable _ErrorWithoutRepr: ValueError>" in record.getMessage()
+
+
+_EXTRA_ERROR = {
+    "error": {
+        "code": -32001,
+        "message": "outer message",
+        "data": {
+            "reason": "the reason",
+            "trace": {"frames": [{"locals": {"secret": "TRACE-DETAIL"}}]},
+        },
+    }
+}
+
+
+async def test_auth_me_error_logs_the_reason_not_the_extra_fields(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """Fields beyond ``reason``/``message`` (``data.trace`` carries the
+    server's frames) stay out of the local log."""
+    client = TrueNASClient("nas.invalid", API_KEY)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return _EXTRA_ERROR
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._fetch_key_owner(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert "'the reason'" in record.getMessage()
+    assert "TRACE-DETAIL" not in record.getMessage()
+
+
+async def test_private_methods_error_logs_the_reason_not_the_extra_fields(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return _EXTRA_ERROR
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._send_private_methods_option(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert "'the reason'" in record.getMessage()
+    assert "TRACE-DETAIL" not in record.getMessage()
+
+
+_LONG_ERROR = {"error": {"code": -32001, "message": "M" * 5000}}
+
+
+async def test_auth_me_error_reason_is_cut_in_the_log(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return _LONG_ERROR
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._fetch_key_owner(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert "M" * 100 in record.getMessage()
+    assert "M" * 501 not in record.getMessage()
+
+
+async def test_private_methods_option_reason_is_cut_in_the_log(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return _LONG_ERROR
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._send_private_methods_option(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert "M" * 100 in record.getMessage()
+    assert "M" * 501 not in record.getMessage()
+
+
+async def test_enable_private_methods_rejection_is_cut_in_the_log(caplog) -> None:
+    """The call path (``enable_private_methods()`` on a live connection) logs
+    the exception built from the reply, also cut to the log limit."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"core.set_options": _LONG_ERROR}
+    ) as server:
+        client = make_client(server)
+        await client.connect()
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.enable_private_methods()
+        await client.close()
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert "M" * 100 in record.getMessage()
+    assert "M" * 501 not in record.getMessage()
 
 
 async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:

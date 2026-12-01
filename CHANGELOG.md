@@ -47,8 +47,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   `interface.query` warning lists. `TrueNASState`'s two "no usable reading" DEBUG lines (the UPS
   and the disk-temperature netdata graph) now log the payload the same way. The certificate-date
   DEBUG line of the domain normalizer quotes the date. Log text changes only in form: an error reads `TrueNASCallError('...')` and a
-  string is quoted (the `auth.me` and `core.set_options` lines show the server's raw error
-  object instead, so a malformed error cannot abort the login while it is being built). A value
+  string is quoted (the `auth.me` and `core.set_options` lines show the error's `reason`, else
+  its `message`, cut to 500 characters, taken straight from the server's error object: its
+  other fields, such as a `trace`, stay out of the log, and a malformed error cannot abort the
+  login while an exception is being built from it). A value
   that cannot be turned into text shows as `<unrepresentable list: RecursionError>` and keeps its
   log record, and a DEBUG line that is not emitted costs no traversal of the value. This is hardening, not a reproduced bug. Exception
   texts (`TrueNASMalformedResponseError` messages) are not log arguments and stay as they are.

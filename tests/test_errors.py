@@ -12,6 +12,7 @@ from websockets.exceptions import InvalidStatus
 from aiotruenas._errors import (
     build_call_error,
     classify_connect_exception,
+    error_for_log,
     is_method_not_found,
 )
 from aiotruenas.exceptions import (
@@ -140,3 +141,27 @@ def test_build_call_error_handles_non_dict_error() -> None:
 )
 def test_is_method_not_found(rpc_error: dict, expected: bool) -> None:
     assert is_method_not_found(build_call_error(rpc_error)) is expected
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        pytest.param(
+            {"message": "m", "data": {"reason": "r", "trace": "T"}}, "'r'", id="reason"
+        ),
+        pytest.param({"message": "m", "data": {"trace": "T"}}, "'m'", id="message"),
+        pytest.param(
+            {"message": "m", "data": {"reason": ""}}, "'m'", id="empty-reason"
+        ),
+        pytest.param({"message": "m", "data": "oops"}, "'m'", id="data-not-a-dict"),
+        pytest.param({"code": 1}, "'TrueNAS returned an RPC error'", id="default"),
+        pytest.param("plain", "'plain'", id="non-dict"),
+    ],
+)
+def test_error_for_log_selects_the_reason(error: object, expected: str) -> None:
+    assert str(error_for_log(error)) == expected
+
+
+def test_error_for_log_bounds_the_text() -> None:
+    assert len(str(error_for_log({"message": "x" * 5000}))) == 500
+    assert len(str(error_for_log(["y"] * 5000))) == 500
