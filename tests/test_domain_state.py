@@ -7645,35 +7645,58 @@ async def test_pool_capacity_debug_lines_escape_the_pool_id(
     _assert_single_escaped_line(messages[0])
 
 
+_DISK_NAME = "sda\nFORGED name"
+_DISK_UID_A = "{serial}A\nFORGED A"
+_DISK_UID_B = "{serial}B\nFORGED B"
+
+
 @pytest.mark.parametrize(
-    ("temperatures", "needles"),
+    ("temperatures", "expected"),
     [
         (
             {"elsewhere": 30.0},
-            ("Disk mapping collision", "No matching temperature entry"),
+            {
+                # One line holding the key and both ids, in any order.
+                "Disk mapping collision": [
+                    (repr(_DISK_NAME), repr(_DISK_UID_A), repr(_DISK_UID_B))
+                ],
+                "No matching temperature entry": [
+                    (f"uid={_DISK_UID_A!r}",),
+                    (f"uid={_DISK_UID_B!r}",),
+                ],
+            },
         ),
-        ({"sda\nFORGED entry": "hot"}, ("Invalid temperature value",)),
+        (
+            {_DISK_NAME: "hot"},
+            {
+                "Invalid temperature value": [
+                    ("'hot'", f"uid={_DISK_UID_A!r}"),
+                    ("'hot'", f"uid={_DISK_UID_B!r}"),
+                ]
+            },
+        ),
     ],
     ids=["no-entry", "invalid-value"],
 )
 async def test_disk_debug_lines_escape_server_derived_ids(
     temperatures: dict[str, Any],
-    needles: tuple[str, ...],
+    expected: dict[str, list[tuple[str, ...]]],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Two disks sharing a name collide in the name map, so ``disk.temperatures``
     decides their temperature: with no entry for them, or a non-numeric one,
-    the DEBUG lines show the disk ids (and the colliding key) escaped."""
-    shared_name = "sda\nFORGED entry"
+    the DEBUG lines show the disk ids (and the colliding key) as one-line reprs.
+    The key and each id carry their own marker, so a line that drops one of
+    them fails even though another value in it still holds a newline."""
     disks = [
         {
             **_DISK_SDA,
-            "name": shared_name,
-            "devname": shared_name,
+            "name": _DISK_NAME,
+            "devname": _DISK_NAME,
             "serial": serial,
-            "identifier": f"{{serial}}{serial}\nFORGED entry",
+            "identifier": uid,
         }
-        for serial in ("A", "B")
+        for serial, uid in (("A", _DISK_UID_A), ("B", _DISK_UID_B))
     ]
     async with FakeTrueNASServer(
         valid_api_key=API_KEY,
@@ -7687,7 +7710,7 @@ async def test_disk_debug_lines_escape_server_derived_ids(
                 }
             ],
             "reporting.netdata_graph": [
-                {"identifier": "x", "aggregations": {"mean": {shared_name: 35.0}}}
+                {"identifier": "x", "aggregations": {"mean": {_DISK_NAME: 35.0}}}
             ],
             "disk.temperatures": temperatures,
         },
@@ -7698,11 +7721,16 @@ async def test_disk_debug_lines_escape_server_derived_ids(
             with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
                 await state.get_disk()
 
-    for needle in needles:
+    for needle, fragments in expected.items():
         messages = _state_log_messages(caplog, logging.DEBUG, needle)
         assert messages, needle
         for message in messages:
             _assert_single_escaped_line(message)
+        for fragment_group in fragments:
+            assert any(
+                all(fragment in message for fragment in fragment_group)
+                for message in messages
+            ), (fragment_group, messages)
 
 
 # --- graph names go into log lines as arguments, not into the template ----
