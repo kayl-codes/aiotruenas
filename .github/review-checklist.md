@@ -81,7 +81,9 @@ and are the reference for these rules; the README's "Semantics" and stale-data p
   `repr()` / f-string built before the call (it also runs for a disabled level), and server text built into the
   message template instead of passed as an argument. An exception message that carries server text reaches the
   log too when the exception is logged (`_LOGGER.exception`, `exc_info=`), as the traceback's last line: build
-  such a message with the server value as `!r` (as the `_malformed(...)` messages do), never raw. An exception that
+  such a message with the server value as `log_repr(value)` (`aiotruenas._logtext`), never raw and never a bare
+  `!r`: `log_repr` is `repr()` that swallows an `Exception`, so a value whose `repr()` fails (nested past the
+  recursion limit) cannot replace the intended exception with a `RecursionError`. An exception that
   is only raised and never logged by the library is not a log line. A value the caller supplies counts too when it
   reaches a log call, such as the `host` in the `TrueNAS %s: ...` lines: it is not server text, but a newline in
   it forges a log entry the same way. Log it as `%r`, or reject control characters where it enters
