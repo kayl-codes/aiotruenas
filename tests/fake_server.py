@@ -51,6 +51,9 @@ class RawEnvelope:
 @dataclass
 class FakeTrueNASServer:
     valid_api_key: str = "1-valid-key"
+    #: The largest message the server accepts (websockets closes with 1009 above
+    #: it). TrueNAS allows 8 kB from a connection that has not logged in yet.
+    max_message_size: int = 2**20
     #: The user that owns ``valid_api_key``: ``auth.login_ex`` checks it and
     #: ``auth.me`` reports it.
     api_key_owner: str = "admin"
@@ -155,7 +158,13 @@ class FakeTrueNASServer:
             await self._connection.close()
 
     async def __aenter__(self) -> FakeTrueNASServer:
-        self._server = await serve(self._handle, self.host, 0, ssl=self.ssl_context)
+        self._server = await serve(
+            self._handle,
+            self.host,
+            0,
+            ssl=self.ssl_context,
+            max_size=self.max_message_size,
+        )
         self.port = self._server.sockets[0].getsockname()[1]
         return self
 
