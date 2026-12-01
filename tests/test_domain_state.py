@@ -6,6 +6,8 @@ import asyncio
 import copy
 import itertools
 import logging
+import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -7238,6 +7240,497 @@ async def test_stale_endpoints_mapping_values_are_real_ds_keys() -> None:
 
     mapped = set(state_module._FALLBACK_KEY_ENDPOINTS.values())
     assert mapped <= set(state.ds)
+
+
+# --- remote text in the state layer's log lines --------------------------
+
+_FORGED = "boom\nFORGED entry"
+
+
+def _state_log_messages(
+    caplog: pytest.LogCaptureFixture, level: int, needle: str
+) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "aiotruenas.domain.state"
+        and r.levelno == level
+        and needle in r.getMessage()
+    ]
+
+
+def _assert_single_escaped_line(message: str) -> None:
+    """The remote text is still readable, but as one line: its newline is
+    escaped, so it cannot start a forged log entry."""
+    assert "\n" not in message
+    assert "\\n" in message
+    assert "FORGED" in message
+
+
+@pytest.mark.parametrize(
+    ("response", "needle"),
+    [
+        (
+            {
+                "error": {
+                    "code": -32603,
+                    "message": _FORGED,
+                    "data": {"error": 1, "errname": "EFAULT", "reason": None},
+                }
+            },
+            "Failed to update SMB connection count",
+        ),
+        (_FORGED, "Malformed 'smb.status' response"),
+    ],
+    ids=["error-message", "malformed-string"],
+)
+async def test_failure_warning_escapes_remote_text(
+    response: Any, needle: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The failing-transition WARNING shows the server's error message or a
+    malformed string payload as an escaped repr, not as raw lines."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"core.set_options": {}, "smb.status": response},
+    ) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_smb()
+
+    messages = _state_log_messages(caplog, logging.WARNING, needle)
+    assert len(messages) == 1
+    _assert_single_escaped_line(messages[0])
+
+
+async def test_eacces_info_line_escapes_remote_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    refused = {
+        "error": {
+            "code": -32603,
+            "message": _FORGED,
+            "data": {"error": 13, "errname": "EACCES", "reason": None},
+        }
+    }
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"core.set_options": {}, "smb.status": refused},
+    ) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_smb()
+
+    messages = _state_log_messages(caplog, logging.INFO, "FULL_ADMIN")
+    assert len(messages) == 1
+    _assert_single_escaped_line(messages[0])
+
+
+async def test_unrecognized_alert_level_logs_escape_the_alert_uuid(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The alert uuid is remote text too: both the first-seen WARNING and the
+    repeat DEBUG line show it escaped."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "alert.list": [
+                {"uuid": "a1\nFORGED entry", "level": "SEVERE"},
+                {"uuid": "a2\nFORGED entry", "level": "SEVERE"},
+            ]
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_alerts()
+
+    first_seen = _state_log_messages(caplog, logging.WARNING, "alert level")
+    repeat = _state_log_messages(caplog, logging.DEBUG, "Unrecognized level")
+    assert len(first_seen) == len(repeat) == 1
+    _assert_single_escaped_line(first_seen[0])
+    _assert_single_escaped_line(repeat[0])
+    # Still the repr of a string: quoted, not a bare ``str()``.
+    assert "(alert 'a1\\nFORGED entry')" in first_seen[0]
+    assert "on alert 'a2\\nFORGED entry'," in repeat[0]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        _FORGED,
+        _FORGED.replace("\n", "\r"),
+        _FORGED.replace("\n", "\x1b[2K"),
+        ("model", _FORGED),
+        {"k": _FORGED},
+        TrueNASCallError(_FORGED),
+    ],
+    ids=["newline", "carriage-return", "escape-sequence", "tuple", "dict", "error"],
+)
+@pytest.mark.parametrize(
+    "template", ["Custom failure: %s", ""], ids=["warning", "generic"]
+)
+async def test_note_fallback_outcome_logs_any_reason_as_one_escaped_line(
+    reason: object, template: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both branches (a caller's ``warning`` template and the generic
+    "Fallback path" line) log the reason by repr, whatever its type."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state._note_fallback_outcome("k", failed=True, warning=template, reason=reason)
+
+    messages = _state_log_messages(caplog, logging.WARNING, "")
+    assert len(messages) == 1
+    assert "FORGED" in messages[0]
+    assert all(ch not in messages[0] for ch in "\n\r\x1b")
+
+
+class _BrokenRepr:
+    def __repr__(self) -> str:
+        raise ValueError("no repr")
+
+
+class _CountingRepr:
+    """Counts how often it is turned into text."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def __repr__(self) -> str:
+        self.count += 1
+        return "'counted'"
+
+
+def _nested_beyond_the_recursion_limit() -> list[Any]:
+    value: list[Any] = []
+    for _ in range(sys.getrecursionlimit() * 100):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ("make_reason", "placeholder"),
+    [
+        (_nested_beyond_the_recursion_limit, "<unrepresentable list: RecursionError>"),
+        (_BrokenRepr, "<unrepresentable _BrokenRepr: ValueError>"),
+    ],
+    ids=["too-deeply-nested", "repr-raises"],
+)
+@pytest.mark.parametrize(
+    ("template", "prefix"),
+    [("Custom failure: %s", "Custom failure: "), ("", "Fallback path 'k' failed: ")],
+    ids=["warning", "generic"],
+)
+async def test_note_fallback_outcome_survives_a_reason_without_a_repr(
+    make_reason: Callable[[], object],
+    placeholder: str,
+    template: str,
+    prefix: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The reason is turned into text here, before logging, so a value whose
+    ``repr()`` fails must not abort the refresh that only reports it: the
+    failure is still recorded and warned about once, with a placeholder that
+    names the type and the error class (never the error's text). Both
+    branches (a caller's template and the generic line) share that text."""
+    reason = make_reason()
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        for _ in range(2):
+            state._note_fallback_outcome(
+                "k", failed=True, warning=template, reason=reason
+            )
+
+    messages = _state_log_messages(caplog, logging.WARNING, "")
+    assert messages == [f"{prefix}{placeholder}"]
+    assert state._fallback_failing["k"] is True
+
+
+def test_unrecognized_alert_level_logs_survive_a_uuid_without_a_repr(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An alert uuid is not a dict key, so it can be a list nested past the
+    recursion limit. A ``%r`` argument would lose the record when logging
+    formats it; both the WARNING and the repeat DEBUG line must still appear."""
+    monkeypatch.setattr(state_module, "_WARNED_ALERT_LEVELS", set())
+    alert = {"uuid": _nested_beyond_the_recursion_limit(), "level": "SEVERE"}
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state_module._alert_level(alert)
+        state_module._alert_level(alert)
+
+    first_seen = _state_log_messages(caplog, logging.WARNING, "alert level")
+    repeat = _state_log_messages(caplog, logging.DEBUG, "Unrecognized level")
+    assert len(first_seen) == len(repeat) == 1
+    assert "(alert <unrepresentable list: RecursionError>)" in first_seen[0]
+    assert "on alert <unrepresentable list: RecursionError>," in repeat[0]
+
+
+def test_repeated_unrecognized_alert_level_does_not_format_the_uuid_without_debug(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeat is logged on every poll, at DEBUG only. While DEBUG is off, the
+    uuid must not be turned into text for a record that is discarded; the first
+    occurrence (a WARNING) is emitted, so it is."""
+    monkeypatch.setattr(state_module, "_WARNED_ALERT_LEVELS", set())
+    calls = _CountingRepr()
+
+    alert = {"uuid": calls, "level": "SEVERE"}
+    with caplog.at_level(logging.INFO, logger="aiotruenas.domain.state"):
+        state_module._alert_level(alert)
+        after_warning = calls.count
+        for _ in range(3):
+            state_module._alert_level(alert)
+
+    assert after_warning >= 1
+    assert calls.count == after_warning
+
+
+async def test_invalid_temperature_log_formats_the_value_only_when_emitted(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The invalid-temperature line is DEBUG and repeats on every poll: with
+    DEBUG off, the server's value is not turned into text."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._ds["disk"] = {"u1": {"name": "sda"}}
+    value = _CountingRepr()
+
+    async def call(method: str, params: Any = None, **_: Any) -> Any:
+        return {"sda": value}
+
+    monkeypatch.setattr(client, "call", call)
+    with caplog.at_level(logging.INFO, logger="aiotruenas.domain.state"):
+        await state._fallback_disk_temperatures(["u1"])
+    assert value.count == 0
+
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        await state._fallback_disk_temperatures(["u1"])
+    assert value.count >= 1
+    assert _state_log_messages(caplog, logging.DEBUG, "Invalid temperature")
+
+
+async def test_failure_reason_is_formatted_only_when_the_warning_is_emitted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With the logger above WARNING the reason, a server payload, is not
+    turned into text; the failure is still recorded."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    reason = _CountingRepr()
+    with caplog.at_level(logging.CRITICAL, logger="aiotruenas.domain.state"):
+        state._note_fallback_outcome("k", failed=True, reason=reason)
+
+    assert reason.count == 0
+    assert state._fallback_failing["k"] is True
+
+    with caplog.at_level(logging.WARNING, logger="aiotruenas.domain.state"):
+        state._note_fallback_outcome("k2", failed=True, reason=reason)
+
+    assert reason.count >= 1
+    assert _state_log_messages(caplog, logging.WARNING, "Fallback path 'k2'") == [
+        "Fallback path 'k2' failed: 'counted'"
+    ]
+
+
+async def test_smb_refusal_log_survives_an_error_message_without_a_repr(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The error's message is whatever the server sent (``_errors`` does not
+    coerce it), so ``%r`` on the error could lose the INFO line."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    err = TrueNASCallError(_nested_beyond_the_recursion_limit(), errname="EACCES")  # type: ignore[arg-type]
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        assert state._latch_smb_denied(err) is True
+
+    messages = _state_log_messages(caplog, logging.INFO, "was refused")
+    assert len(messages) == 1
+    assert "(<unrepresentable TrueNASCallError: RecursionError>)" in messages[0]
+
+
+async def test_directoryservices_unsupported_log_survives_an_errname_without_a_repr(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``code`` and ``errname`` are taken from the server's error object as
+    they are, so one of them can be a list nested past the recursion limit
+    while the other matches the check that led here."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    err = TrueNASCallError(
+        "no such method",
+        code=-32601,
+        errname=_nested_beyond_the_recursion_limit(),  # type: ignore[arg-type]
+    )
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state._note_directoryservices_unsupported(err)
+
+    messages = _state_log_messages(caplog, logging.DEBUG, "is not available")
+    assert len(messages) == 1
+    assert (
+        "(code=-32601, errname=<unrepresentable list: RecursionError>)" in messages[0]
+    )
+
+
+async def test_invalid_temperature_log_survives_a_value_without_a_repr(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``disk.temperatures`` value is remote text and not a dict key, so a
+    list nested past the recursion limit must not lose the DEBUG line."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._ds["disk"] = {"u1": {"name": "sda"}}
+
+    async def call(method: str, params: Any = None, **_: Any) -> Any:
+        return {"sda": _nested_beyond_the_recursion_limit()}
+
+    monkeypatch.setattr(client, "call", call)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        await state._fallback_disk_temperatures(["u1"])
+
+    messages = _state_log_messages(caplog, logging.DEBUG, "Invalid temperature")
+    assert len(messages) == 1
+    assert (
+        "value <unrepresentable list: RecursionError> for disk uid='u1'"
+        in (messages[0])
+    )
+
+
+@pytest.mark.parametrize(
+    ("figures", "needle"),
+    [
+        ({"size": 1000, "allocated": 2000, "free": 500}, "Implausible capacity"),
+        ({"size": 1000, "allocated": 100, "free": 650}, "Inconsistent capacity"),
+    ],
+    ids=["implausible", "inconsistent"],
+)
+async def test_pool_capacity_debug_lines_escape_the_pool_id(
+    figures: dict[str, int], needle: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The pool id comes from the server: its DEBUG capacity lines show it
+    escaped."""
+    pool = {
+        **_POOL_TANK,
+        "guid": "111\nFORGED entry",
+        "path": "/mnt/other",
+        "name": "other",
+        **figures,
+    }
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "pool.dataset.query": [_ROOT_DATASET],
+            "pool.query": [pool],
+            "boot.get_state": {},
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_pool()
+
+    messages = _state_log_messages(caplog, logging.DEBUG, needle)
+    assert len(messages) == 1
+    _assert_single_escaped_line(messages[0])
+
+
+_DISK_NAME = "sda\nFORGED name"
+_DISK_UID_A = "{serial}A\nFORGED A"
+_DISK_UID_B = "{serial}B\nFORGED B"
+
+
+@pytest.mark.parametrize(
+    ("temperatures", "expected"),
+    [
+        (
+            {"elsewhere": 30.0},
+            {
+                # One line holding the key and both ids, in any order.
+                "Disk mapping collision": [
+                    (repr(_DISK_NAME), repr(_DISK_UID_A), repr(_DISK_UID_B))
+                ],
+                "No matching temperature entry": [
+                    (f"uid={_DISK_UID_A!r}",),
+                    (f"uid={_DISK_UID_B!r}",),
+                ],
+            },
+        ),
+        (
+            {_DISK_NAME: "hot"},
+            {
+                "Invalid temperature value": [
+                    ("'hot'", f"uid={_DISK_UID_A!r}"),
+                    ("'hot'", f"uid={_DISK_UID_B!r}"),
+                ]
+            },
+        ),
+    ],
+    ids=["no-entry", "invalid-value"],
+)
+async def test_disk_debug_lines_escape_server_derived_ids(
+    temperatures: dict[str, Any],
+    expected: dict[str, list[tuple[str, ...]]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two disks sharing a name collide in the name map, so ``disk.temperatures``
+    decides their temperature: with no entry for them, or a non-numeric one,
+    the DEBUG lines show the disk ids (and the colliding key) as one-line reprs.
+    The key and each id carry their own marker, so a line that drops one of
+    them fails even though another value in it still holds a newline."""
+    disks = [
+        {
+            **_DISK_SDA,
+            "name": _DISK_NAME,
+            "devname": _DISK_NAME,
+            "serial": serial,
+            "identifier": uid,
+        }
+        for serial, uid in (("A", _DISK_UID_A), ("B", _DISK_UID_B))
+    ]
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "disk.query": disks,
+            "reporting.netdata_graphs": [
+                {
+                    "name": "disktemp",
+                    "title": "Disk Temperature",
+                    "vertical_label": "Celsius",
+                }
+            ],
+            "reporting.netdata_graph": [
+                {"identifier": "x", "aggregations": {"mean": {_DISK_NAME: 35.0}}}
+            ],
+            "disk.temperatures": temperatures,
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_disk()
+
+    for needle, fragments in expected.items():
+        messages = _state_log_messages(caplog, logging.DEBUG, needle)
+        assert messages, needle
+        for message in messages:
+            _assert_single_escaped_line(message)
+        for fragment_group in fragments:
+            assert any(
+                all(fragment in message for fragment in fragment_group)
+                for message in messages
+            ), (fragment_group, messages)
 
 
 # --- graph names go into log lines as arguments, not into the template ----
