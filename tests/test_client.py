@@ -31,6 +31,7 @@ from aiotruenas import (
 )
 from aiotruenas.client import (
     _frame_log_is_safe,
+    _is_unaddressed_error,
     _secret_frame,
     _warn_unsafe_frame_log,
 )
@@ -343,6 +344,104 @@ async def test_login_ex_rpc_error_is_a_call_error() -> None:
             await client.connect()
         assert e.value.errname == "EINVAL"
         assert not isinstance(e.value, TrueNASAuthenticationError)
+
+
+@pytest.mark.parametrize("username", [OWNER, None])
+async def test_login_error_reply_with_null_id_fails_fast(username: str | None) -> None:
+    """An error reply with ``id: null`` ends the login at once, not as a timeout."""
+    method = "auth.login_ex" if username else "auth.login_with_api_key"
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, null_id_error_for={method}
+    ) as server:
+        # A timeout of 30 s would make a skipped reply a very slow failure.
+        client = make_client(server, username=username, query_timeout=30)
+        async with asyncio.timeout(5):
+            with pytest.raises(TrueNASCallError, match="Invalid Request") as e:
+                await client.connect()
+        assert e.value.code == -32600
+        assert API_KEY not in str(e.value)
+        assert not client.connected
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"jsonrpc": "2.0", "id": None, "result": True},
+        {"jsonrpc": "2.0", "error": {"code": -32600, "message": "no id"}},
+        {"jsonrpc": "2.0", "id": None, "method": "x", "error": {"code": 1}},
+        {"jsonrpc": "2.0", "id": None, "error": None},
+        {"jsonrpc": "2.0", "id": None, "error": {}},
+        {"jsonrpc": "2.0", "id": 99, "error": {"code": 1, "message": "other"}},
+    ],
+)
+def test_reply_without_a_null_id_error_is_not_unaddressed(message: dict) -> None:
+    assert not _is_unaddressed_error(message)
+
+
+def test_error_reply_with_a_null_id_is_unaddressed() -> None:
+    assert _is_unaddressed_error({"id": None, "error": {"code": -32600}})
+
+
+@pytest.mark.parametrize("username", [OWNER, None])
+async def test_login_skips_frames_that_are_not_its_reply(username: str | None) -> None:
+    """Notifications, non-objects and a null-id error with a method come first."""
+    frames = [
+        "null",
+        "42",
+        "[]",
+        json.dumps({"jsonrpc": "2.0", "method": "collection_update", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "id": None, "method": "x", "error": {"code": 1}}),
+    ]
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, frames_before_login_reply=frames
+    ) as server:
+        client = make_client(server, username=username)
+        await client.connect()
+        try:
+            assert client.connected
+            assert client.username == OWNER
+        finally:
+            await client.close()
+
+
+async def test_auth_me_error_reply_with_null_id_keeps_the_login(caplog) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, null_id_error_for={"auth.me"}
+    ) as server:
+        client = make_client(server)
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.connect()
+            try:
+                assert client.connected
+                assert client.username is None
+            finally:
+                await client.close()
+    records = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.DEBUG]
+    assert "Invalid Request" in records[0].getMessage()
+
+
+async def test_private_methods_option_error_reply_with_null_id_is_not_fatal(
+    caplog,
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, null_id_error_for={"core.set_options"}
+    ) as server:
+        client = make_client(server)
+        client._private_methods = True  # as enable_private_methods() leaves it
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.connect()
+            try:
+                assert client.connected
+            finally:
+                await client.close()
+    failures = [
+        r for r in caplog.records if "could not enable private methods" in r.message
+    ]
+    assert [r.levelno for r in failures] == [logging.WARNING]
+    # The server's error text, not the "has no result" branch of a reply that
+    # lost its ``error``.
+    assert "Invalid Request" in failures[0].getMessage()
 
 
 def test_fake_login_ex_rejects_missing_username() -> None:
