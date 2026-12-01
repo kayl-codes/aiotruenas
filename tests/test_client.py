@@ -30,10 +30,12 @@ from aiotruenas import (
     TrueNASMalformedResponseError,
 )
 from aiotruenas.client import (
-    _frame_log_is_safe,
+    _FRAME_PADDING_CAP,
+    _LOGIN_FRAME_HEAD,
+    _LOGIN_FRAME_PLACEHOLDER,
+    _HideLoginFrames,
     _is_unaddressed_error,
     _secret_frame,
-    _warn_unsafe_frame_log,
 )
 
 API_KEY = "1-valid-key"
@@ -90,36 +92,167 @@ async def test_login_with_username_uses_login_ex() -> None:
             await client.close()
 
 
+# websockets logs the frames of the client's connections under this name.
+CLIENT_FRAME_LOGGER = "websockets.client.aiotruenas"
+# Sizes inside the range ``_secret_frame``'s padding covers (1 to 2048) and
+# outside it: 0 or less makes websockets log the whole frame, a huge one outgrows
+# the padding.
+LOG_SIZES = [-1, 0, 1, 75, 2048, 2049, 50_000]
+
+
+def _client_frame_log(caplog) -> list[str]:
+    """What websockets logged for the client's own connections."""
+    return [r.getMessage() for r in caplog.records if r.name == CLIENT_FRAME_LOGGER]
+
+
+@pytest.mark.parametrize("log_size", LOG_SIZES)
 @pytest.mark.parametrize(
     "key", [RARE_KEY_CHARS * 12, RARE_KEY_CHARS], ids=["long", "short"]
 )
 @pytest.mark.parametrize("username", [OWNER, None], ids=["login_ex", "legacy"])
 async def test_login_does_not_leak_the_key_into_debug_logs(
-    monkeypatch, caplog, key: str, username: str | None
+    monkeypatch, caplog, key: str, username: str | None, log_size: int
 ) -> None:
-    """websockets logs each frame's head and tail at DEBUG: neither may
-    carry any part of the API key, on either login path and for any key length.
+    """websockets logs each frame's head and tail at DEBUG, and everything of it
+    for a log size of 0: no part of the API key may reach the log, on either
+    login path, for any key length and any WEBSOCKETS_MAX_LOG_SIZE.
     """
-    # The default size, whatever WEBSOCKETS_MAX_LOG_SIZE says in this process.
-    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", 75)
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", log_size)
     async with FakeTrueNASServer(valid_api_key=key, api_key_owner=OWNER) as server:
         client = TrueNASClient(
             server.host, key, use_tls=False, port=server.port, username=username
         )
         with caplog.at_level(logging.DEBUG):
             await client.connect()
+            # The login went through: no connection error, no warning.
+            logged_in = [r for r in caplog.records if r.levelno >= logging.WARNING]
             await client.close()
 
-    messages = [r.getMessage() for r in caplog.records]
-    # The login frame was logged (so the check below can fail).
-    sent = [
-        m for m in messages if m.startswith("> TEXT") and '"method": "auth.log' in m
-    ]
-    assert sent
-    # ... and it was padded: the elided tail is whitespace, not params.
-    assert all(" " * 20 in m for m in sent)
+    assert not logged_in
+    messages = _client_frame_log(caplog)
+    # The login frame was logged (so the check below can fail), hidden.
+    assert f"> {_LOGIN_FRAME_PLACEHOLDER}" in messages
     # Not one character of the key (prefix and tail included) was logged.
     assert not _key_chars_in(key, messages)
+    # The whole log of the process, but the fake server's side of it, which
+    # websockets logs unfiltered: nothing of the key either, at any log size
+    # the padding covers.
+    if 1 <= log_size <= _FRAME_PADDING_CAP:
+        everything = [r.getMessage() for r in caplog.records]
+        assert not _key_chars_in(key, everything)
+
+
+async def test_other_frames_are_still_logged(caplog) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"system.info": {}}
+    ) as server:
+        client = make_client(server)
+        # websockets decides at connect time whether it logs frames at all.
+        with caplog.at_level(logging.DEBUG):
+            await client.connect()
+            try:
+                await client.call("system.info")
+            finally:
+                await client.close()
+    sent = [m for m in _client_frame_log(caplog) if m.startswith("> TEXT")]
+    assert any('"method": "system.info"' in m for m in sent)
+    # Only login frames are replaced (only ``auth.login*`` carries the key).
+    assert f"> {_LOGIN_FRAME_PLACEHOLDER}" in _client_frame_log(caplog)
+    assert sent.count(f"> {_LOGIN_FRAME_PLACEHOLDER}") == 1
+
+
+@pytest.mark.parametrize("log_size", [0, 75, 10**9])
+async def test_call_with_a_login_method_does_not_leak_the_key(
+    monkeypatch, caplog, log_size: int
+) -> None:
+    """The filter covers every frame of the connection, not only the login in
+    ``connect()``.
+    """
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", log_size)
+    key = RARE_KEY_CHARS * 12
+    async with FakeTrueNASServer(valid_api_key=key, api_key_owner=OWNER) as server:
+        client = TrueNASClient(server.host, key, use_tls=False, port=server.port)
+        with caplog.at_level(logging.DEBUG):
+            await client.connect()
+            try:
+                caplog.clear()  # only the frames of the call below
+                await client.call("auth.login_with_api_key", [key])
+            finally:
+                await client.close()
+    messages = _client_frame_log(caplog)
+    assert f"> {_LOGIN_FRAME_PLACEHOLDER}" in messages
+    assert not _key_chars_in(key, messages)
+
+
+def _frame_record(*args: object) -> logging.LogRecord:
+    return logging.LogRecord("n", logging.DEBUG, __file__, 1, "> %s", args, None)
+
+
+def test_hide_login_frames_replaces_only_login_frames() -> None:
+    login = Frame(Opcode.TEXT, _secret_frame(1, "auth.login_ex", ["k"]).encode())
+    other = Frame(
+        Opcode.TEXT,
+        b'{"jsonrpc": "2.0", "id": 2, "method": "system.info", "params": []}',
+    )
+    hidden, shown = _frame_record(login), _frame_record(other)
+    assert _HideLoginFrames().filter(hidden)
+    assert _HideLoginFrames().filter(shown)
+    assert hidden.getMessage() == f"> {_LOGIN_FRAME_PLACEHOLDER}"
+    assert shown.getMessage() == f"> {other}"
+
+
+@pytest.mark.parametrize("wrap", [bytes, bytearray, memoryview])
+def test_hide_login_frames_reads_any_bytes_like_frame_data(wrap) -> None:
+    data = _secret_frame(1, "auth.login_ex", ["k"]).encode()
+    record = _frame_record(Frame(Opcode.TEXT, wrap(data)))
+    assert _HideLoginFrames().filter(record)
+    assert record.getMessage() == f"> {_LOGIN_FRAME_PLACEHOLDER}"
+
+
+def test_hide_login_frames_hides_a_frame_it_cannot_read_instead_of_raising() -> None:
+    record = _frame_record(Frame(Opcode.TEXT, 12345))  # type: ignore[arg-type]
+    assert _HideLoginFrames().filter(record)
+    assert record.getMessage() == f"> {_LOGIN_FRAME_PLACEHOLDER}"
+
+
+@pytest.mark.parametrize(
+    ("text", "hidden"),
+    [
+        ('TEXT \'{"method": "auth.login_ex"...\'', True),
+        ('TEXT \'{"method": "system.info"}\'', False),
+    ],
+)
+def test_hide_login_frames_also_checks_an_already_formatted_frame(
+    text: str, hidden: bool
+) -> None:
+    record = _frame_record(text)
+    assert _HideLoginFrames().filter(record)
+    assert (record.getMessage() == f"> {_LOGIN_FRAME_PLACEHOLDER}") is hidden
+
+
+@pytest.mark.parametrize("method", ["auth.login_with_api_key", "auth.login_ex"])
+def test_login_frame_carries_its_method_within_the_filter_window(
+    monkeypatch, method: str
+) -> None:
+    """The filter only looks at the first bytes of a frame: the padded login
+    request must keep its method inside that window, whatever the padding.
+    """
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", 10**9)  # the widest padding
+    frame = Frame(Opcode.TEXT, _secret_frame(1, method, ["k" * 64]).encode())
+    assert method.encode() in frame.data[:_LOGIN_FRAME_HEAD]
+    record = _frame_record(frame)
+    assert _HideLoginFrames().filter(record)
+    assert record.getMessage() == f"> {_LOGIN_FRAME_PLACEHOLDER}"
+
+
+def test_hide_login_frames_keeps_records_without_frames() -> None:
+    plain = logging.LogRecord("n", logging.DEBUG, __file__, 1, "a %s", ("b",), None)
+    keyed = logging.LogRecord(
+        "n", logging.DEBUG, __file__, 1, "%(a)s", ({"a": 1},), None
+    )
+    assert _HideLoginFrames().filter(plain)
+    assert _HideLoginFrames().filter(keyed)
+    assert (plain.getMessage(), keyed.getMessage()) == ("a b", "1")
 
 
 @pytest.mark.parametrize(
@@ -143,82 +276,51 @@ def test_secret_frame_rejects_params_that_are_not_a_list() -> None:
 
 
 def test_secret_frame_padding_is_capped_for_a_huge_log_size(monkeypatch) -> None:
-    """WEBSOCKETS_MAX_LOG_SIZE must not decide how much memory a login frame takes."""
+    """WEBSOCKETS_MAX_LOG_SIZE must not decide how much memory a login frame takes,
+    nor push it over the 8 kB TrueNAS accepts from a connection not yet logged in
+    (seen live: close code 1007 for a login frame of about 65 kB).
+    """
     monkeypatch.setattr(Frame, "MAX_LOG_SIZE", 10**9)
-    frame = _secret_frame(1, "auth.login_with_api_key", ["k"])
-    assert len(frame) < 2 * 32768 + 200
-    assert json.loads(frame)["params"] == ["k"]
+    frame = _secret_frame(1, "auth.login_with_api_key", ["k" * 128])
+    assert len(frame.encode()) < 8 * 1024
+    assert json.loads(frame)["params"] == ["k" * 128]
 
 
-@pytest.mark.parametrize(
-    ("log_size", "safe"),
-    [(-1, False), (0, False), (1, True), (75, True), (32768, True), (32769, False)],
-)
-def test_frame_log_is_safe_only_inside_the_range_padding_covers(
-    monkeypatch, log_size: int, safe: bool
+@pytest.mark.parametrize("username", [OWNER, None], ids=["login_ex", "legacy"])
+async def test_login_stays_below_the_limit_for_a_connection_not_logged_in_yet(
+    monkeypatch, username: str | None
 ) -> None:
-    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", log_size)
-    assert _frame_log_is_safe() is safe
+    """TrueNAS closes such a connection (1007) when a message exceeds 8 kB; with a
+    huge WEBSOCKETS_MAX_LOG_SIZE the padding must still leave the login below it.
+    """
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", 10**9)
+    key = "k" * 128
+    async with FakeTrueNASServer(
+        valid_api_key=key, api_key_owner=OWNER, max_message_size=8 * 1024
+    ) as server:
+        client = TrueNASClient(
+            server.host, key, use_tls=False, port=server.port, username=username
+        )
+        await client.connect()
+        try:
+            assert client.connected
+        finally:
+            await client.close()
 
 
-@pytest.mark.parametrize("log_size", [1, 3, 5, 6, 7, 75, 3000, 16425, 32768])
+@pytest.mark.parametrize("log_size", [1, 3, 5, 6, 7, 75, 683, 2048])
 @pytest.mark.parametrize("method", ["auth.login_with_api_key", "auth.login_ex"])
 def test_secret_frame_hides_the_key_in_the_real_websockets_frame_log(
     monkeypatch, log_size: int, method: str
 ) -> None:
-    """Every log size ``_frame_log_is_safe`` accepts really hides the key: this
-    runs websockets' own ``Frame.__str__``, not a model of it.
+    """Without the filter, the padding alone hides the key for these log sizes:
+    this runs websockets' own ``Frame.__str__``, not a model of it.
     """
     monkeypatch.setattr(Frame, "MAX_LOG_SIZE", log_size)
-    assert _frame_log_is_safe()
     key = RARE_KEY_CHARS * 12
     frame = _secret_frame(1, method, [key])
     logged = str(Frame(Opcode.TEXT, frame.encode()))
     assert not _key_chars_in(key, [logged])
-
-
-@pytest.fixture(autouse=True)
-def _clear_unsafe_frame_log_warnings():
-    """The warning is cached per log size for the process: isolate the tests."""
-    _warn_unsafe_frame_log.cache_clear()
-    yield
-    _warn_unsafe_frame_log.cache_clear()
-
-
-def _log_size_warnings(caplog) -> list[logging.LogRecord]:
-    return [r for r in caplog.records if "WEBSOCKETS_MAX_LOG_SIZE" in r.getMessage()]
-
-
-@pytest.mark.parametrize("username", [None, OWNER], ids=["legacy", "login_ex"])
-async def test_login_warns_once_per_unsafe_log_size_without_the_key(
-    monkeypatch, caplog, username: str | None
-) -> None:
-    """The login still works; the operator hears of each unsafe size once, and
-    nothing logged at any level carries the key.
-    """
-    key = RARE_KEY_CHARS * 2
-    async with FakeTrueNASServer(valid_api_key=key, api_key_owner=OWNER) as server:
-        client = TrueNASClient(
-            server.host, key, use_tls=False, port=server.port, username=username
-        )
-        with caplog.at_level(logging.DEBUG, logger="aiotruenas"):
-            for log_size in (0, 10**9, 0):
-                monkeypatch.setattr(Frame, "MAX_LOG_SIZE", log_size)
-                await client.connect()
-                await client.close()
-    warnings = _log_size_warnings(caplog)
-    assert [r.args[0] for r in warnings] == [0, 10**9]
-    assert not _key_chars_in(key, [r.getMessage() for r in caplog.records])
-
-
-async def test_login_does_not_warn_with_a_safe_log_size(monkeypatch, caplog) -> None:
-    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", 75)
-    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
-        client = make_client(server)
-        with caplog.at_level(logging.WARNING, logger="aiotruenas"):
-            await client.connect()
-            await client.close()
-    assert not _log_size_warnings(caplog)
 
 
 async def test_login_without_username_learns_it_from_auth_me() -> None:

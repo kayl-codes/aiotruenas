@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import json
 import logging
 import ssl
@@ -98,23 +97,73 @@ def _normalize_params(params: list | dict | None) -> list | dict:
     return params if isinstance(params, list) else [params]
 
 
-#: websockets' DEBUG frame log shows only the head and the tail of a longer
-#: text frame: by default (``Frame.MAX_LOG_SIZE`` 75, settable through the
-#: ``WEBSOCKETS_MAX_LOG_SIZE`` environment variable) the first 48 and the last
-#: 24 characters. Padding the params of a secret request with at least
-#: ``MAX_LOG_SIZE`` whitespace characters on each side keeps every character
-#: of them out of the log, whatever the key's length or the order of the fields.
+#: websockets logs every frame at DEBUG, and ``Frame.MAX_LOG_SIZE`` (the
+#: ``WEBSOCKETS_MAX_LOG_SIZE`` environment variable, default 75) decides how
+#: much of a text frame that shows: by default the first 48 and the last 24
+#: characters. A login request carries the API key, so two layers keep it out:
 #:
-#: The padding only works for log sizes in a range. With 0 (or less) websockets
-#: slices ``data[-0:]``, which is the whole frame. The padding stops growing at
-#: ``_FRAME_PADDING_CAP`` (an environment variable must not decide how
-#: much memory a login frame takes), and the logged head reaches the key once
-#: ``2 * cut`` exceeds that padding, measured at about 49,000 on websockets
-#: 17.2. The range 1 to ``_FRAME_PADDING_CAP`` is inside that with
-#: margin; outside it ``_warn_unsafe_frame_log`` says so, once.
+#: * ``_HideLoginFrames`` replaces any logged login frame by a placeholder, for
+#:   every log size (0 or a huge value included). It sits on the logger of the
+#:   client's connections, ``_WEBSOCKETS_LOGGER_NAME``, which
+#:   ``_websockets_logger`` creates on the first connection, like websockets
+#:   creates its own: created at import, a ``logging.config.dictConfig`` run
+#:   afterwards (``disable_existing_loggers`` defaults to true) would disable it.
+#:   A ``dictConfig`` run after that first connection can still disable it; the
+#:   connection then logs no frames at all, which is safe as well.
+#: * ``_secret_frame`` pads the params of a login request with whitespace, so
+#:   that for sizes up to ``_FRAME_PADDING_CAP`` no character of them falls into
+#:   the logged head or tail even if the filter did not recognise the frame.
+_WEBSOCKETS_LOGGER_NAME = "websockets.client.aiotruenas"
+_LOGIN_FRAME_MARKER = b"auth.login"
+#: The method sits in the first bytes of every request this client builds.
+_LOGIN_FRAME_HEAD = 256
+_LOGIN_FRAME_PLACEHOLDER = "TEXT '<login request hidden>'"
 _FRAME_PADDING_MIN = 64
-_FRAME_PADDING_CAP = 1 << 15
-_MIN_SAFE_LOG_SIZE = 1
+#: TrueNAS closes a connection that has not logged in yet when it sends a message
+#: over 8 kB (close code 1007, "Anonymous connection max message length is 8 kB",
+#: seen live with a 65 kB login frame). Two paddings of this size keep a login
+#: frame at about 4 kB, however large ``WEBSOCKETS_MAX_LOG_SIZE`` is.
+_FRAME_PADDING_CAP = 2048
+
+
+def _is_login_frame(value: object) -> bool:
+    """Whether ``value`` is a logged frame that carries a login request.
+
+    A frame whose data cannot be read counts as a login frame: a logging filter
+    must not raise (it would break the send or the parser), and hiding too much
+    is safe.
+    """
+    if isinstance(value, str):
+        # A websockets version that logs the frame already formatted.
+        return _LOGIN_FRAME_MARKER.decode() in value[:_LOGIN_FRAME_HEAD]
+    if not isinstance(value, Frame):
+        return False
+    try:
+        return _LOGIN_FRAME_MARKER in bytes(value.data[:_LOGIN_FRAME_HEAD])
+    except (TypeError, ValueError):
+        return True
+
+
+class _HideLoginFrames(logging.Filter):
+    """Replace a logged login frame (it carries the API key) by a placeholder."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _LOGIN_FRAME_PLACEHOLDER if _is_login_frame(arg) else arg
+                for arg in record.args
+            )
+        return True
+
+
+_HIDE_LOGIN_FRAMES = _HideLoginFrames()
+
+
+def _websockets_logger() -> logging.Logger:
+    """Return the logger for the client's connections, with its filter attached."""
+    logger = logging.getLogger(_WEBSOCKETS_LOGGER_NAME)
+    logger.addFilter(_HIDE_LOGIN_FRAMES)  # a no-op once attached
+    return logger
 
 
 def _is_unaddressed_error(message: dict[str, Any]) -> bool:
@@ -131,33 +180,14 @@ def _is_unaddressed_error(message: dict[str, Any]) -> bool:
     )
 
 
-def _frame_log_is_safe() -> bool:
-    """Whether padding keeps the key out of websockets' current DEBUG frame log."""
-    return _MIN_SAFE_LOG_SIZE <= Frame.MAX_LOG_SIZE <= _FRAME_PADDING_CAP
-
-
-@functools.cache
-def _warn_unsafe_frame_log(log_size: int) -> None:
-    """Warn once per log size that DEBUG logging of ``websockets`` can show the key."""
-    _LOGGER.warning(
-        "WEBSOCKETS_MAX_LOG_SIZE is %d: with DEBUG logging for 'websockets' "
-        "the login frame, API key included, can appear in the log. Use a value "
-        "from %d to %d, or leave that logger above DEBUG.",
-        log_size,
-        _MIN_SAFE_LOG_SIZE,
-        _FRAME_PADDING_CAP,
-    )
-
-
 def _secret_frame(rpc_id: int, method: str, params: list) -> str:
     """Serialize a request whose params carry the API key.
 
     The params array is padded with whitespace (insignificant in JSON), so
     neither the head nor the tail that websockets logs at DEBUG can hold a
-    character of the key. That holds only while ``Frame.MAX_LOG_SIZE`` is
-    between 1 and ``_FRAME_PADDING_CAP`` inclusive (see
-    :func:`_frame_log_is_safe`); outside it the padding cannot hide the key.
-    Never log the result.
+    character of the key, for ``Frame.MAX_LOG_SIZE`` from 1 up to
+    ``_FRAME_PADDING_CAP``. Outside that range ``_HideLoginFrames`` is what
+    keeps the key out of the log. Never log the result.
     """
     if not isinstance(params, list):
         raise TypeError("the params of a secret frame must be a list")
@@ -320,6 +350,7 @@ class TrueNASClient:
             "max_size": _MAX_MESSAGE_SIZE,
             "ping_interval": _PING_INTERVAL,
             "open_timeout": _OPEN_TIMEOUT,
+            "logger": _websockets_logger(),
         }
         if self._use_tls:
             kwargs["ssl"] = await self._get_ssl_context(quiet=quiet)
@@ -382,15 +413,11 @@ class TrueNASClient:
         Only for ``connect()``, before the reader of ``ws`` runs: nothing
         routes replies yet, and a lost connection counts as lost at login.
         ``secret=True`` is for a request whose params carry the API key: its
-        frame is padded so that websockets' DEBUG frame log does not show any
-        part of the params, as long as ``Frame.MAX_LOG_SIZE`` is in the range
-        :func:`_frame_log_is_safe` accepts; otherwise it warns once (see
-        :func:`_secret_frame`).
+        frame is padded (see :func:`_secret_frame`), and websockets' DEBUG
+        frame log hides it anyway (see ``_HideLoginFrames``).
         """
         rpc_id = self._next_id()
         if secret:
-            if not _frame_log_is_safe():
-                _warn_unsafe_frame_log(Frame.MAX_LOG_SIZE)
             frame = _secret_frame(rpc_id, method, params)
         else:
             frame = json.dumps(
@@ -903,8 +930,9 @@ class TrueNASClient:
         is sent; the connection stays usable.
 
         ``params`` go out as they are, so websockets' DEBUG frame log shows
-        their first and last characters. Only the login of :meth:`connect` is
-        padded to keep the API key out of that log; do not pass secrets here.
+        their first and last characters. Only the frames of ``auth.login*``
+        methods are hidden from that log (see ``_HideLoginFrames``); do not pass
+        other secrets here.
         """
         result, _ = await self._call_on_connection(method, params, call_timeout=timeout)
         return await self._wait_for_job(result) if job else result

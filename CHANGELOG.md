@@ -27,13 +27,16 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 ### Fixed
 
 - The API key no longer appears in websockets' DEBUG frame log. That log shows the first 48 and
-  the last 24 characters of each text frame, which exposed the last characters of the key on
-  the `auth.login_with_api_key` frame. Both login requests now pad their params with whitespace,
-  which is insignificant in JSON, so no character of the key falls into the logged head or tail,
-  whatever the key's length. The padding follows `WEBSOCKETS_MAX_LOG_SIZE` but stops at 32768
-  characters. With a value of 0 or less, or above 32768, the padding cannot (reliably) hide
-  the key, so the login logs one warning (without the key) that `websockets` DEBUG logging may
-  show it.
+  the last 24 characters of each text frame (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), which
+  exposed the last characters of the key on the `auth.login_with_api_key` frame. The client's
+  connections now log through the logger `websockets.client.aiotruenas`, a child of
+  `websockets.client`: level and handlers set on `websockets` or `websockets.client` still apply,
+  but a logging filter on `websockets.client` or a match on that logger's name no longer sees
+  them. It shows any frame of a login request as `TEXT '<login request hidden>'`, whatever `WEBSOCKETS_MAX_LOG_SIZE` is, and
+  that includes a `call()` of a login method. Both login requests also pad their params with
+  whitespace (insignificant in JSON), at most 2048 characters on each side, because TrueNAS closes
+  a connection that has not logged in yet when it sends more than 8 kB (seen live: close code
+  1007 for a login frame of 65 kB).
 - An error reply with `"id": null` during `connect()` (JSON-RPC 2.0 sends it when the server
   cannot tell which request failed) no longer ends as a timeout. Only one request is in flight
   there, so the reply counts as its answer and raises `TrueNASCallError` at once. The login
