@@ -36,6 +36,7 @@ from aiotruenas.client import (
     _HideLoginFrames,
     _is_unaddressed_error,
     _secret_frame,
+    _websockets_logger,
 )
 
 API_KEY = "1-valid-key"
@@ -253,6 +254,32 @@ def test_hide_login_frames_keeps_records_without_frames() -> None:
     assert _HideLoginFrames().filter(plain)
     assert _HideLoginFrames().filter(keyed)
     assert (plain.getMessage(), keyed.getMessage()) == ("a b", "1")
+
+
+@pytest.mark.parametrize(
+    "disabled_ancestor", ["websockets.client", "websockets", "", None]
+)
+def test_client_logger_follows_a_disabled_ancestor(
+    disabled_ancestor: str | None,
+) -> None:
+    # Logger.disabled does not reach children: an application that silenced
+    # websockets.client (or any logger above it, the root included) must not see
+    # this child's records either. The check walks the whole chain.
+    names = ["websockets.client", "websockets", ""]
+    loggers = {name: logging.getLogger(name) for name in names}
+    child = logging.getLogger(CLIENT_FRAME_LOGGER)
+    saved = {name: logger.disabled for name, logger in loggers.items()}
+    saved_child = child.disabled
+    try:
+        for name, logger in loggers.items():
+            logger.disabled = name == disabled_ancestor
+        child.disabled = False
+        assert _websockets_logger() is child
+        assert child.disabled is (disabled_ancestor is not None)
+    finally:
+        for name, logger in loggers.items():
+            logger.disabled = saved[name]
+        child.disabled = saved_child
 
 
 @pytest.mark.parametrize(

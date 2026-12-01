@@ -109,7 +109,9 @@ def _normalize_params(params: list | dict | None) -> list | dict:
 #:   creates its own: created at import, a ``logging.config.dictConfig`` run
 #:   afterwards (``disable_existing_loggers`` defaults to true) would disable it.
 #:   A ``dictConfig`` run after that first connection can still disable it; the
-#:   connection then logs no frames at all, which is safe as well.
+#:   connection then logs no frames at all, which is safe as well. A logger is
+#:   not disabled with its parent, so ``_websockets_logger`` disables this one
+#:   when ``websockets.client`` or another ancestor is disabled.
 #: * ``_secret_frame`` pads the params of a login request with whitespace, so
 #:   that for sizes up to ``_FRAME_PADDING_CAP`` no character of them falls into
 #:   the logged head or tail even if the filter did not recognise the frame.
@@ -159,10 +161,27 @@ class _HideLoginFrames(logging.Filter):
 _HIDE_LOGIN_FRAMES = _HideLoginFrames()
 
 
+def _ancestor_disabled(logger: logging.Logger) -> bool:
+    """Whether any logger above ``logger`` is disabled."""
+    node = logger.parent
+    while node is not None:
+        if node.disabled:
+            return True
+        node = node.parent
+    return False
+
+
 def _websockets_logger() -> logging.Logger:
-    """Return the logger for the client's connections, with its filter attached."""
+    """Return the logger for the client's connections, with its filter attached.
+
+    ``Logger.disabled`` does not reach child loggers, so an application that
+    silenced ``websockets.client`` would otherwise still see this child's records.
+    The logger is only ever disabled here, never re-enabled.
+    """
     logger = logging.getLogger(_WEBSOCKETS_LOGGER_NAME)
     logger.addFilter(_HIDE_LOGIN_FRAMES)  # a no-op once attached
+    if _ancestor_disabled(logger):
+        logger.disabled = True
     return logger
 
 
