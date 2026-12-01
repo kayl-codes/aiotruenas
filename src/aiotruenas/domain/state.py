@@ -21,7 +21,7 @@ import copy
 import hashlib
 from collections.abc import Callable, Hashable, Mapping
 from datetime import UTC, datetime
-from logging import DEBUG, getLogger
+from logging import getLogger
 from typing import Any, TypedDict, cast
 
 from .._errors import is_method_not_found
@@ -507,7 +507,7 @@ def _log_repr(value: object) -> str:
     an exception here would abort the refresh that was only reporting a
     failure. For a value that is not a scalar (a list or dict from the
     server, not a dict key), a ``%r`` argument loses its whole record the
-    same way, so pass ``_log_repr(value)`` as a ``%s`` argument instead.
+    same way, so pass ``_LazyRepr(value)`` as a ``%s`` argument instead.
     """
     try:
         return repr(value)
@@ -516,6 +516,20 @@ def _log_repr(value: object) -> str:
         # Only class names go into the text: the error's own message can carry
         # remote text again.
         return f"<unrepresentable {type(value).__qualname__}: {type(err).__name__}>"
+
+
+class _LazyRepr:
+    """A server value for a ``%s`` log argument, turned into text by ``_log_repr``
+    only when logging formats the record. A record that is not emitted (its
+    level is disabled) costs no traversal of a large or nested value."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def __str__(self) -> str:
+        return _log_repr(self._value)
 
 
 def _alert_level(alert: dict[str, Any]) -> str:
@@ -536,26 +550,26 @@ def _alert_level(alert: dict[str, Any]) -> str:
     level_repr = full_repr[:_ALERT_LEVEL_REPR_MAX]
     key = hashlib.sha256(full_repr.encode("utf-8", "surrogatepass")).digest()
     # The uuid is remote text and, unlike a pool or disk id, not a dict key, so
-    # it can be a list or dict nested past the recursion limit. It is turned
-    # into text only in the branch that logs it, and a repeat (which happens on
-    # every poll) not at all while DEBUG is off.
+    # it can be a list or dict nested past the recursion limit. It becomes text
+    # only when the record is emitted: a repeat (logged on every poll) costs
+    # nothing while DEBUG is off.
+    uuid = _LazyRepr(alert.get("uuid"))
     if key in _WARNED_ALERT_LEVELS or (
         len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX
     ):
-        if _LOGGER.isEnabledFor(DEBUG):
-            _LOGGER.debug(
-                "Unrecognized level %s on alert %s, treating as %s",
-                level_repr,
-                _log_repr(alert.get("uuid")),
-                _ALERT_LEVEL_UNKNOWN,
-            )
+        _LOGGER.debug(
+            "Unrecognized level %s on alert %s, treating as %s",
+            level_repr,
+            uuid,
+            _ALERT_LEVEL_UNKNOWN,
+        )
     else:
         _WARNED_ALERT_LEVELS.add(key)
         _LOGGER.warning(
             "Unrecognized TrueNAS alert level %s (alert %s), treating as %s; "
             "please report this at https://github.com/kayl-codes/aiotruenas/issues",
             level_repr,
-            _log_repr(alert.get("uuid")),
+            uuid,
             _ALERT_LEVEL_UNKNOWN,
         )
         if len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX:
@@ -2009,8 +2023,8 @@ class TrueNASState:
             _LOGGER.debug(
                 "'directoryservices.config' is not available on this TrueNAS "
                 "release (code=%s, errname=%s); reporting no directory service",
-                _log_repr(err.code),
-                _log_repr(err.errname),
+                _LazyRepr(err.code),
+                _LazyRepr(err.errname),
             )
         self._ds["directoryservices"] = {}
         # Nothing was fetched this poll, so there is no stale value to report.
@@ -2176,7 +2190,7 @@ class TrueNASState:
         _LOGGER.info(
             "'smb.status' was refused (%s); it needs an API key with the "
             "FULL_ADMIN role, so the SMB connection count is no longer queried",
-            _log_repr(err),
+            _LazyRepr(err),
         )
         return True
 
@@ -2514,8 +2528,9 @@ class TrueNASState:
             if not self._fallback_failing.get(key, False):
                 # ``reason`` is remote input (a server error message, a
                 # malformed payload): log its repr so a newline or control
-                # character in it cannot forge log entries.
-                reason_text = _log_repr(reason)
+                # character in it cannot forge log entries. Text is made when
+                # the record is emitted, so a disabled level costs nothing.
+                reason_text = _LazyRepr(reason)
                 if warning:
                     _LOGGER.warning(warning, *args, reason_text)
                 else:
@@ -2644,7 +2659,7 @@ class TrueNASState:
             else:
                 _LOGGER.debug(
                     "Invalid temperature value %s for disk uid=%r",
-                    _log_repr(matched),
+                    _LazyRepr(matched),
                     uid,
                 )
 

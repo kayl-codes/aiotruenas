@@ -7394,6 +7394,17 @@ class _BrokenRepr:
         raise ValueError("no repr")
 
 
+class _CountingRepr:
+    """Counts how often it is turned into text."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def __repr__(self) -> str:
+        self.count += 1
+        return "'counted'"
+
+
 def _nested_beyond_the_recursion_limit() -> list[Any]:
     value: list[Any] = []
     for _ in range(sys.getrecursionlimit() * 100):
@@ -7465,23 +7476,68 @@ def test_repeated_unrecognized_alert_level_does_not_format_the_uuid_without_debu
 ) -> None:
     """A repeat is logged on every poll, at DEBUG only. While DEBUG is off, the
     uuid must not be turned into text for a record that is discarded; the first
-    occurrence (a WARNING) formats it once."""
+    occurrence (a WARNING) is emitted, so it is."""
     monkeypatch.setattr(state_module, "_WARNED_ALERT_LEVELS", set())
-    calls: list[object] = []
+    calls = _CountingRepr()
 
-    class _CountingRepr:
-        def __repr__(self) -> str:
-            calls.append(self)
-            return "'counted'"
-
-    alert = {"uuid": _CountingRepr(), "level": "SEVERE"}
+    alert = {"uuid": calls, "level": "SEVERE"}
     with caplog.at_level(logging.INFO, logger="aiotruenas.domain.state"):
         state_module._alert_level(alert)
-        assert len(calls) == 1
+        after_warning = calls.count
         for _ in range(3):
             state_module._alert_level(alert)
 
-    assert len(calls) == 1
+    assert after_warning >= 1
+    assert calls.count == after_warning
+
+
+async def test_invalid_temperature_log_formats_the_value_only_when_emitted(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The invalid-temperature line is DEBUG and repeats on every poll: with
+    DEBUG off, the server's value is not turned into text."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._ds["disk"] = {"u1": {"name": "sda"}}
+    value = _CountingRepr()
+
+    async def call(method: str, params: Any = None, **_: Any) -> Any:
+        return {"sda": value}
+
+    monkeypatch.setattr(client, "call", call)
+    with caplog.at_level(logging.INFO, logger="aiotruenas.domain.state"):
+        await state._fallback_disk_temperatures(["u1"])
+    assert value.count == 0
+
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        await state._fallback_disk_temperatures(["u1"])
+    assert value.count >= 1
+    assert _state_log_messages(caplog, logging.DEBUG, "Invalid temperature")
+
+
+async def test_failure_reason_is_formatted_only_when_the_warning_is_emitted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With the logger above WARNING the reason, a server payload, is not
+    turned into text; the failure is still recorded."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    reason = _CountingRepr()
+    with caplog.at_level(logging.CRITICAL, logger="aiotruenas.domain.state"):
+        state._note_fallback_outcome("k", failed=True, reason=reason)
+
+    assert reason.count == 0
+    assert state._fallback_failing["k"] is True
+
+    with caplog.at_level(logging.WARNING, logger="aiotruenas.domain.state"):
+        state._note_fallback_outcome("k2", failed=True, reason=reason)
+
+    assert reason.count >= 1
+    assert _state_log_messages(caplog, logging.WARNING, "Fallback path 'k2'") == [
+        "Fallback path 'k2' failed: 'counted'"
+    ]
 
 
 async def test_smb_refusal_log_survives_an_error_message_without_a_repr(

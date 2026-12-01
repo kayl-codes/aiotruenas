@@ -38,7 +38,8 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   `<unrepresentable list: RecursionError>` instead of aborting the refresh that reports it. The
   same placeholder replaces a server value that cannot be turned into text in the alert-level
   lines (the alert `uuid`), the invalid-temperature line, the refused-`smb.status` line and the
-  missing-`directoryservices.config` line, so none of them loses its log record.
+  missing-`directoryservices.config` line, so none of them loses its log record. Those values
+  are turned into text only when logging emits the record, so a disabled log level costs nothing.
 - `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
   graph name as a logging argument instead of building it into the message template. A `%` in
   a name would have made the deferred formatting fail, so the record was dropped (with a
