@@ -26,14 +26,29 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ### Fixed
 
+- The API key no longer appears in websockets' DEBUG frame log. That log shows the first 48 and
+  the last 24 characters of each text frame, which exposed the last characters of the key on
+  the `auth.login_with_api_key` frame. Both login requests now pad their params with whitespace,
+  which is insignificant in JSON, so no character of the key falls into the logged head or tail,
+  whatever the key's length. The padding follows `WEBSOCKETS_MAX_LOG_SIZE` but stops at 32768
+  characters. With a value of 0 or less, or above 32768, the padding cannot (reliably) hide
+  the key, so the login logs one warning (without the key) that `websockets` DEBUG logging may
+  show it.
+- An error reply with `"id": null` during `connect()` (JSON-RPC 2.0 sends it when the server
+  cannot tell which request failed) no longer ends as a timeout. Only one request is in flight
+  there, so the reply counts as its answer and raises `TrueNASCallError` at once. The login
+  treats it like any other error reply, so a "method not found" on `auth.login_with_api_key`
+  still raises `TrueNASAuthenticationError` (asking for the username). For `auth.me` and
+  `core.set_options` it is handled like any other error reply too: logged, the login stays.
+  Notifications and replies of other requests are still skipped.
 - `TrueNASState.get_directoryservices()` no longer raises on a TrueNAS release that does not have
   `directoryservices.config` (reported on 25.04, kayl-codes/homeassistant-truenas#196). It returns
   an empty map like "no directory service configured", keeps `"directoryservices"` out of
   `stale_endpoints` and logs the first occurrence once at DEBUG. The call is still tried on every
   poll, so an upgrade is picked up without reconnecting. A directory service configured on such a
-  release is not reported. Other call errors, and a missing
-  `directoryservices.status` once the config exists, are still raised. A real server answers an
-  unknown method with JSON-RPC `-32601` and no `errname`, so the check accepts both.
+  release is not reported. Other call errors, and a missing `directoryservices.status` once the
+  config exists, are still raised. A real server answers an unknown method with JSON-RPC `-32601`
+  and no `errname`, so the check accepts both.
 
 ## [1.9.0] - 2026-11-03
 

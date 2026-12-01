@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import ssl
@@ -12,6 +13,7 @@ from typing import Any, Self
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
+from websockets.frames import Frame
 from websockets.protocol import State
 
 from ._errors import build_call_error, classify_connect_exception, is_method_not_found
@@ -49,6 +51,7 @@ _JOB_MISSING_RETRY_LIMIT = 5
 _JSONRPC_VERSION = "2.0"
 _KEY_ERROR = "error"
 _KEY_RESULT = "result"
+_KEY_METHOD = "method"
 _CLOSED_BY_CLIENT = "connection closed by the client"
 _SET_OPTIONS = "core.set_options"
 _PRIVATE_METHODS_OPTION = {"private_methods": True}
@@ -91,6 +94,76 @@ def _normalize_params(params: list | dict | None) -> list | dict:
     if params is None:
         return []
     return params if isinstance(params, list) else [params]
+
+
+#: websockets' DEBUG frame log shows only the head and the tail of a longer
+#: text frame: by default (``Frame.MAX_LOG_SIZE`` 75, settable through the
+#: ``WEBSOCKETS_MAX_LOG_SIZE`` environment variable) the first 48 and the last
+#: 24 characters. Padding the params of a secret request with at least
+#: ``MAX_LOG_SIZE`` whitespace characters on each side keeps every character
+#: of them out of the log, whatever the key's length or the order of the fields.
+#:
+#: The padding only works for log sizes in a range. With 0 (or less) websockets
+#: slices ``data[-0:]``, which is the whole frame. The padding stops growing at
+#: ``_FRAME_PADDING_CAP`` (an environment variable must not decide how
+#: much memory a login frame takes), and the logged head reaches the key once
+#: ``2 * cut`` exceeds that padding, measured at about 49,000 on websockets
+#: 17.2. The range 1 to ``_FRAME_PADDING_CAP`` is inside that with
+#: margin; outside it ``_warn_unsafe_frame_log`` says so, once.
+_FRAME_PADDING_MIN = 64
+_FRAME_PADDING_CAP = 1 << 15
+_MIN_SAFE_LOG_SIZE = 1
+
+
+def _is_unaddressed_error(message: dict[str, Any]) -> bool:
+    """Return whether ``message`` is a JSON-RPC error reply with ``"id": null``.
+
+    A notification has a ``method``; a reply has none. Only an ``error`` reply
+    whose ``id`` is explicitly ``null`` counts, not one without an ``id``.
+    """
+    return (
+        "id" in message
+        and message["id"] is None
+        and _KEY_METHOD not in message
+        and bool(message.get(_KEY_ERROR))
+    )
+
+
+def _frame_log_is_safe() -> bool:
+    """Whether padding keeps the key out of websockets' current DEBUG frame log."""
+    return _MIN_SAFE_LOG_SIZE <= Frame.MAX_LOG_SIZE <= _FRAME_PADDING_CAP
+
+
+@functools.cache
+def _warn_unsafe_frame_log(log_size: int) -> None:
+    """Warn once per log size that DEBUG logging of ``websockets`` can show the key."""
+    _LOGGER.warning(
+        "WEBSOCKETS_MAX_LOG_SIZE is %d: with DEBUG logging for 'websockets' "
+        "the login frame, API key included, can appear in the log. Use a value "
+        "from %d to %d, or leave that logger above DEBUG.",
+        log_size,
+        _MIN_SAFE_LOG_SIZE,
+        _FRAME_PADDING_CAP,
+    )
+
+
+def _secret_frame(rpc_id: int, method: str, params: list) -> str:
+    """Serialize a request whose params carry the API key.
+
+    The params array is padded with whitespace (insignificant in JSON), so
+    neither the head nor the tail that websockets logs at DEBUG can hold a
+    character of the key. That holds only while ``Frame.MAX_LOG_SIZE`` is
+    between 1 and ``_FRAME_PADDING_CAP`` inclusive (see
+    :func:`_frame_log_is_safe`); outside it the padding cannot hide the key.
+    Never log the result.
+    """
+    if not isinstance(params, list):
+        raise TypeError("the params of a secret frame must be a list")
+    head = json.dumps({"jsonrpc": _JSONRPC_VERSION, "id": rpc_id, "method": method})
+    items = json.dumps(params)[1:-1]
+    size = min(max(_FRAME_PADDING_MIN, Frame.MAX_LOG_SIZE), _FRAME_PADDING_CAP)
+    pad = " " * size
+    return f'{head[:-1]}, "params": [{pad}{items}{pad}]}}'
 
 
 def _check_login_ex_result(result: Any) -> None:
@@ -266,8 +339,12 @@ class TrueNASClient:
         """Wait for the JSON-RPC response matching ``rpc_id``.
 
         Any message with a different (or missing) ``id`` is an unsolicited
-        server notification/event and is silently skipped. The caller is
-        expected to bound this with ``asyncio.timeout()``.
+        server notification/event and is silently skipped. The one exception
+        is an error reply with ``"id": null``: JSON-RPC 2.0 uses it when the
+        server cannot tell which request failed. Only one request is in
+        flight here, so it can only be the answer to ``rpc_id``. Skipping it
+        would turn a clear error into a timeout. The caller is expected to
+        bound this with ``asyncio.timeout()``.
         """
         while True:
             message = await ws.recv()
@@ -277,26 +354,46 @@ class TrueNASClient:
                 candidate = json.loads(message)
             except json.JSONDecodeError:
                 continue
-            if isinstance(candidate, dict) and candidate.get("id") == rpc_id:
+            if not isinstance(candidate, dict):
+                continue
+            if candidate.get("id") == rpc_id or _is_unaddressed_error(candidate):
                 return candidate
 
     async def _request_before_reader(
-        self, ws: ClientConnection, method: str, params: list, *, what: str
+        self,
+        ws: ClientConnection,
+        method: str,
+        params: list,
+        *,
+        what: str,
+        secret: bool = False,
     ) -> dict[str, Any]:
         """Send one request on ``ws`` and wait for its raw reply.
 
         Only for ``connect()``, before the reader of ``ws`` runs: nothing
         routes replies yet, and a lost connection counts as lost at login.
+        ``secret=True`` is for a request whose params carry the API key: its
+        frame is padded so that websockets' DEBUG frame log does not show any
+        part of the params, as long as ``Frame.MAX_LOG_SIZE`` is in the range
+        :func:`_frame_log_is_safe` accepts; otherwise it warns once (see
+        :func:`_secret_frame`).
         """
         rpc_id = self._next_id()
-        payload = {
-            "jsonrpc": _JSONRPC_VERSION,
-            "id": rpc_id,
-            "method": method,
-            "params": params,
-        }
+        if secret:
+            if not _frame_log_is_safe():
+                _warn_unsafe_frame_log(Frame.MAX_LOG_SIZE)
+            frame = _secret_frame(rpc_id, method, params)
+        else:
+            frame = json.dumps(
+                {
+                    "jsonrpc": _JSONRPC_VERSION,
+                    "id": rpc_id,
+                    "method": method,
+                    "params": params,
+                }
+            )
         try:
-            await ws.send(json.dumps(payload))
+            await ws.send(frame)
             async with asyncio.timeout(self._query_timeout):
                 return await self._await_response(ws, rpc_id)
         except TimeoutError as exc:
@@ -319,16 +416,15 @@ class TrueNASClient:
         self._username = await self._fetch_key_owner(ws)
 
     async def _login_ex(self, ws: ClientConnection, username: str) -> None:
-        # Never log this payload: it carries the API key. The key comes first:
-        # websockets' DEBUG frame log shows a frame's first 48 and last 24
-        # characters, which then hold the envelope head and the mechanism.
+        # Never log this payload: it carries the API key. The secret frame
+        # keeps it out of websockets' DEBUG frame log (see _secret_frame).
         login_data = {
             "api_key": self._api_key,
             "username": username,
             "mechanism": "API_KEY_PLAIN",
         }
         response = await self._request_before_reader(
-            ws, _LOGIN_EX, [login_data], what=_WHAT_LOGIN
+            ws, _LOGIN_EX, [login_data], what=_WHAT_LOGIN, secret=True
         )
         if response.get(_KEY_ERROR):
             raise build_call_error(response[_KEY_ERROR])
@@ -336,7 +432,7 @@ class TrueNASClient:
 
     async def _login_legacy(self, ws: ClientConnection) -> None:
         response = await self._request_before_reader(
-            ws, _LOGIN_LEGACY, [self._api_key], what=_WHAT_LOGIN
+            ws, _LOGIN_LEGACY, [self._api_key], what=_WHAT_LOGIN, secret=True
         )
         if response.get(_KEY_ERROR):
             error = build_call_error(response[_KEY_ERROR])
@@ -796,6 +892,10 @@ class TrueNASClient:
         ``params`` that cannot be serialized to JSON raise the error from
         :func:`json.dumps` (e.g. ``TypeError``, ``ValueError``) before anything
         is sent; the connection stays usable.
+
+        ``params`` go out as they are, so websockets' DEBUG frame log shows
+        their first and last characters. Only the login of :meth:`connect` is
+        padded to keep the API key out of that log; do not pass secrets here.
         """
         result, _ = await self._call_on_connection(method, params, call_timeout=timeout)
         return await self._wait_for_job(result) if job else result

@@ -14,6 +14,7 @@ import pytest
 import trustme
 from fake_server import NO_RESULT, FakeTrueNASServer, RawEnvelope
 from websockets.asyncio.client import ClientConnection
+from websockets.frames import Frame, Opcode
 from websockets.protocol import State
 
 from aiotruenas import (
@@ -28,9 +29,23 @@ from aiotruenas import (
     TrueNASHandshakeTimeoutError,
     TrueNASMalformedResponseError,
 )
+from aiotruenas.client import (
+    _frame_log_is_safe,
+    _is_unaddressed_error,
+    _secret_frame,
+    _warn_unsafe_frame_log,
+)
 
 API_KEY = "1-valid-key"
 OWNER = "ha-reader"
+# A key made only of characters that occur in none of the log lines the leak
+# tests inspect: finding any single one of them there is a (partial) leak.
+RARE_KEY_CHARS = "~^`$#@!"
+
+
+def _key_chars_in(key: str, texts: list[str]) -> set[str]:
+    """The characters of ``key`` that occur anywhere in ``texts``."""
+    return {c for c in key if any(c in text for text in texts)}
 
 
 def make_client(server: FakeTrueNASServer, **kwargs) -> TrueNASClient:
@@ -75,25 +90,135 @@ async def test_login_with_username_uses_login_ex() -> None:
             await client.close()
 
 
-async def test_login_ex_does_not_leak_the_key_into_debug_logs(caplog) -> None:
+@pytest.mark.parametrize(
+    "key", [RARE_KEY_CHARS * 12, RARE_KEY_CHARS], ids=["long", "short"]
+)
+@pytest.mark.parametrize("username", [OWNER, None], ids=["login_ex", "legacy"])
+async def test_login_does_not_leak_the_key_into_debug_logs(
+    monkeypatch, caplog, key: str, username: str | None
+) -> None:
     """websockets logs each frame's head and tail at DEBUG: neither may
-    carry any part of a realistic (64+ character) API key.
+    carry any part of the API key, on either login path and for any key length.
     """
-    long_key = "7-" + "Zq9Kx4" * 11
-    async with FakeTrueNASServer(valid_api_key=long_key, api_key_owner=OWNER) as server:
+    # The default size, whatever WEBSOCKETS_MAX_LOG_SIZE says in this process.
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", 75)
+    async with FakeTrueNASServer(valid_api_key=key, api_key_owner=OWNER) as server:
         client = TrueNASClient(
-            server.host, long_key, use_tls=False, port=server.port, username=OWNER
+            server.host, key, use_tls=False, port=server.port, username=username
         )
         with caplog.at_level(logging.DEBUG):
             await client.connect()
             await client.close()
 
     messages = [r.getMessage() for r in caplog.records]
-    # The login frame was logged (its tail is the mechanism, not the key).
-    assert any('"API_KEY_PLAIN"}]}' in m for m in messages)
-    # No 5-character window of the key (prefix and tail included) was logged.
-    windows = {long_key[i : i + 5] for i in range(len(long_key) - 4)}
-    assert not [w for w in windows if any(w in m for m in messages)]
+    # The login frame was logged (so the check below can fail).
+    sent = [
+        m for m in messages if m.startswith("> TEXT") and '"method": "auth.log' in m
+    ]
+    assert sent
+    # ... and it was padded: the elided tail is whitespace, not params.
+    assert all(" " * 20 in m for m in sent)
+    # Not one character of the key (prefix and tail included) was logged.
+    assert not _key_chars_in(key, messages)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [[], ["k"], ["k", {"a": 1}], ['a"b\\c-ü€']],
+    ids=["empty", "one", "several", "escapes"],
+)
+def test_secret_frame_is_valid_json_with_the_params_intact(params: list) -> None:
+    frame = _secret_frame(7, "auth.login_with_api_key", params)
+    assert json.loads(frame) == {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "auth.login_with_api_key",
+        "params": params,
+    }
+
+
+def test_secret_frame_rejects_params_that_are_not_a_list() -> None:
+    with pytest.raises(TypeError):
+        _secret_frame(1, "m", {"a": 1})  # type: ignore[arg-type]
+
+
+def test_secret_frame_padding_is_capped_for_a_huge_log_size(monkeypatch) -> None:
+    """WEBSOCKETS_MAX_LOG_SIZE must not decide how much memory a login frame takes."""
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", 10**9)
+    frame = _secret_frame(1, "auth.login_with_api_key", ["k"])
+    assert len(frame) < 2 * 32768 + 200
+    assert json.loads(frame)["params"] == ["k"]
+
+
+@pytest.mark.parametrize(
+    ("log_size", "safe"),
+    [(-1, False), (0, False), (1, True), (75, True), (32768, True), (32769, False)],
+)
+def test_frame_log_is_safe_only_inside_the_range_padding_covers(
+    monkeypatch, log_size: int, safe: bool
+) -> None:
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", log_size)
+    assert _frame_log_is_safe() is safe
+
+
+@pytest.mark.parametrize("log_size", [1, 3, 5, 6, 7, 75, 3000, 16425, 32768])
+@pytest.mark.parametrize("method", ["auth.login_with_api_key", "auth.login_ex"])
+def test_secret_frame_hides_the_key_in_the_real_websockets_frame_log(
+    monkeypatch, log_size: int, method: str
+) -> None:
+    """Every log size ``_frame_log_is_safe`` accepts really hides the key: this
+    runs websockets' own ``Frame.__str__``, not a model of it.
+    """
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", log_size)
+    assert _frame_log_is_safe()
+    key = RARE_KEY_CHARS * 12
+    frame = _secret_frame(1, method, [key])
+    logged = str(Frame(Opcode.TEXT, frame.encode()))
+    assert not _key_chars_in(key, [logged])
+
+
+@pytest.fixture(autouse=True)
+def _clear_unsafe_frame_log_warnings():
+    """The warning is cached per log size for the process: isolate the tests."""
+    _warn_unsafe_frame_log.cache_clear()
+    yield
+    _warn_unsafe_frame_log.cache_clear()
+
+
+def _log_size_warnings(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if "WEBSOCKETS_MAX_LOG_SIZE" in r.getMessage()]
+
+
+@pytest.mark.parametrize("username", [None, OWNER], ids=["legacy", "login_ex"])
+async def test_login_warns_once_per_unsafe_log_size_without_the_key(
+    monkeypatch, caplog, username: str | None
+) -> None:
+    """The login still works; the operator hears of each unsafe size once, and
+    nothing logged at any level carries the key.
+    """
+    key = RARE_KEY_CHARS * 2
+    async with FakeTrueNASServer(valid_api_key=key, api_key_owner=OWNER) as server:
+        client = TrueNASClient(
+            server.host, key, use_tls=False, port=server.port, username=username
+        )
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas"):
+            for log_size in (0, 10**9, 0):
+                monkeypatch.setattr(Frame, "MAX_LOG_SIZE", log_size)
+                await client.connect()
+                await client.close()
+    warnings = _log_size_warnings(caplog)
+    assert [r.args[0] for r in warnings] == [0, 10**9]
+    assert not _key_chars_in(key, [r.getMessage() for r in caplog.records])
+
+
+async def test_login_does_not_warn_with_a_safe_log_size(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(Frame, "MAX_LOG_SIZE", 75)
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        client = make_client(server)
+        with caplog.at_level(logging.WARNING, logger="aiotruenas"):
+            await client.connect()
+            await client.close()
+    assert not _log_size_warnings(caplog)
 
 
 async def test_login_without_username_learns_it_from_auth_me() -> None:
@@ -194,7 +319,7 @@ async def test_login_ex_unexpected_result_is_never_success(result: object) -> No
 def _answer_requests_with(client: TrueNASClient, reply: dict) -> None:
     """Answer every request ``connect()`` sends before its reader with ``reply``."""
 
-    async def fake_request(ws, method, params, *, what):
+    async def fake_request(ws, method, params, *, what, secret=False):
         return {"jsonrpc": "2.0", "id": 1, **reply}
 
     client._request_before_reader = fake_request  # type: ignore[method-assign]
@@ -219,6 +344,104 @@ async def test_login_ex_rpc_error_is_a_call_error() -> None:
             await client.connect()
         assert e.value.errname == "EINVAL"
         assert not isinstance(e.value, TrueNASAuthenticationError)
+
+
+@pytest.mark.parametrize("username", [OWNER, None])
+async def test_login_error_reply_with_null_id_fails_fast(username: str | None) -> None:
+    """An error reply with ``id: null`` ends the login at once, not as a timeout."""
+    method = "auth.login_ex" if username else "auth.login_with_api_key"
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, null_id_error_for={method}
+    ) as server:
+        # A timeout of 30 s would make a skipped reply a very slow failure.
+        client = make_client(server, username=username, query_timeout=30)
+        async with asyncio.timeout(5):
+            with pytest.raises(TrueNASCallError, match="Invalid Request") as e:
+                await client.connect()
+        assert e.value.code == -32600
+        assert API_KEY not in str(e.value)
+        assert not client.connected
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"jsonrpc": "2.0", "id": None, "result": True},
+        {"jsonrpc": "2.0", "error": {"code": -32600, "message": "no id"}},
+        {"jsonrpc": "2.0", "id": None, "method": "x", "error": {"code": 1}},
+        {"jsonrpc": "2.0", "id": None, "error": None},
+        {"jsonrpc": "2.0", "id": None, "error": {}},
+        {"jsonrpc": "2.0", "id": 99, "error": {"code": 1, "message": "other"}},
+    ],
+)
+def test_reply_without_a_null_id_error_is_not_unaddressed(message: dict) -> None:
+    assert not _is_unaddressed_error(message)
+
+
+def test_error_reply_with_a_null_id_is_unaddressed() -> None:
+    assert _is_unaddressed_error({"id": None, "error": {"code": -32600}})
+
+
+@pytest.mark.parametrize("username", [OWNER, None])
+async def test_login_skips_frames_that_are_not_its_reply(username: str | None) -> None:
+    """Notifications, non-objects and a null-id error with a method come first."""
+    frames = [
+        "null",
+        "42",
+        "[]",
+        json.dumps({"jsonrpc": "2.0", "method": "collection_update", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "id": None, "method": "x", "error": {"code": 1}}),
+    ]
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, frames_before_login_reply=frames
+    ) as server:
+        client = make_client(server, username=username)
+        await client.connect()
+        try:
+            assert client.connected
+            assert client.username == OWNER
+        finally:
+            await client.close()
+
+
+async def test_auth_me_error_reply_with_null_id_keeps_the_login(caplog) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, api_key_owner=OWNER, null_id_error_for={"auth.me"}
+    ) as server:
+        client = make_client(server)
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.connect()
+            try:
+                assert client.connected
+                assert client.username is None
+            finally:
+                await client.close()
+    records = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.DEBUG]
+    assert "Invalid Request" in records[0].getMessage()
+
+
+async def test_private_methods_option_error_reply_with_null_id_is_not_fatal(
+    caplog,
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, null_id_error_for={"core.set_options"}
+    ) as server:
+        client = make_client(server)
+        client._private_methods = True  # as enable_private_methods() leaves it
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.connect()
+            try:
+                assert client.connected
+            finally:
+                await client.close()
+    failures = [
+        r for r in caplog.records if "could not enable private methods" in r.message
+    ]
+    assert [r.levelno for r in failures] == [logging.WARNING]
+    # The server's error text, not the "has no result" branch of a reply that
+    # lost its ``error``.
+    assert "Invalid Request" in failures[0].getMessage()
 
 
 def test_fake_login_ex_rejects_missing_username() -> None:
