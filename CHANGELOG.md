@@ -36,9 +36,11 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   show it.
 - An error reply with `"id": null` during `connect()` (JSON-RPC 2.0 sends it when the server
   cannot tell which request failed) no longer ends as a timeout. Only one request is in flight
-  there, so the reply counts as its answer and raises `TrueNASCallError` at once (for `auth.me` and `core.set_options` it is handled like any
-  other error reply: logged, the login stays). Notifications
-  and replies of other requests are still skipped.
+  there, so the reply counts as its answer and raises `TrueNASCallError` at once. The login
+  treats it like any other error reply, so a "method not found" on `auth.login_with_api_key`
+  still raises `TrueNASAuthenticationError` (asking for the username). For `auth.me` and
+  `core.set_options` it is handled like any other error reply too: logged, the login stays.
+  Notifications and replies of other requests are still skipped.
 
 ## [1.9.0] - 2026-11-03
 
