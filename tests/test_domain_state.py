@@ -7352,6 +7352,9 @@ async def test_unrecognized_alert_level_logs_escape_the_alert_uuid(
     assert len(first_seen) == len(repeat) == 1
     _assert_single_escaped_line(first_seen[0])
     _assert_single_escaped_line(repeat[0])
+    # Still the repr of a string: quoted, not a bare ``str()``.
+    assert "(alert 'a1\\nFORGED entry')" in first_seen[0]
+    assert "on alert 'a2\\nFORGED entry'," in repeat[0]
 
 
 @pytest.mark.parametrize(
@@ -7436,6 +7439,91 @@ async def test_note_fallback_outcome_survives_a_reason_without_a_repr(
     messages = _state_log_messages(caplog, logging.WARNING, "")
     assert messages == [f"{prefix}{placeholder}"]
     assert state._fallback_failing["k"] is True
+
+
+def test_unrecognized_alert_level_logs_survive_a_uuid_without_a_repr(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An alert uuid is not a dict key, so it can be a list nested past the
+    recursion limit. A ``%r`` argument would lose the record when logging
+    formats it; both the WARNING and the repeat DEBUG line must still appear."""
+    monkeypatch.setattr(state_module, "_WARNED_ALERT_LEVELS", set())
+    alert = {"uuid": _nested_beyond_the_recursion_limit(), "level": "SEVERE"}
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state_module._alert_level(alert)
+        state_module._alert_level(alert)
+
+    first_seen = _state_log_messages(caplog, logging.WARNING, "alert level")
+    repeat = _state_log_messages(caplog, logging.DEBUG, "Unrecognized level")
+    assert len(first_seen) == len(repeat) == 1
+    assert "(alert <unrepresentable list: RecursionError>)" in first_seen[0]
+    assert "on alert <unrepresentable list: RecursionError>," in repeat[0]
+
+
+async def test_smb_refusal_log_survives_an_error_message_without_a_repr(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The error's message is whatever the server sent (``_errors`` does not
+    coerce it), so ``%r`` on the error could lose the INFO line."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    err = TrueNASCallError(_nested_beyond_the_recursion_limit(), errname="EACCES")  # type: ignore[arg-type]
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        assert state._latch_smb_denied(err) is True
+
+    messages = _state_log_messages(caplog, logging.INFO, "was refused")
+    assert len(messages) == 1
+    assert "(<unrepresentable TrueNASCallError: RecursionError>)" in messages[0]
+
+
+async def test_directoryservices_unsupported_log_survives_an_errname_without_a_repr(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``code`` and ``errname`` are taken from the server's error object as
+    they are, so one of them can be a list nested past the recursion limit
+    while the other matches the check that led here."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    err = TrueNASCallError(
+        "no such method",
+        code=-32601,
+        errname=_nested_beyond_the_recursion_limit(),  # type: ignore[arg-type]
+    )
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state._note_directoryservices_unsupported(err)
+
+    messages = _state_log_messages(caplog, logging.DEBUG, "is not available")
+    assert len(messages) == 1
+    assert (
+        "(code=-32601, errname=<unrepresentable list: RecursionError>)" in messages[0]
+    )
+
+
+async def test_invalid_temperature_log_survives_a_value_without_a_repr(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``disk.temperatures`` value is remote text and not a dict key, so a
+    list nested past the recursion limit must not lose the DEBUG line."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._ds["disk"] = {"u1": {"name": "sda"}}
+
+    async def call(method: str, params: Any = None, **_: Any) -> Any:
+        return {"sda": _nested_beyond_the_recursion_limit()}
+
+    monkeypatch.setattr(client, "call", call)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        await state._fallback_disk_temperatures(["u1"])
+
+    messages = _state_log_messages(caplog, logging.DEBUG, "Invalid temperature")
+    assert len(messages) == 1
+    assert (
+        "value <unrepresentable list: RecursionError> for disk uid='u1'"
+        in (messages[0])
+    )
 
 
 @pytest.mark.parametrize(

@@ -35,7 +35,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   lines (including the line for a non-numeric `disk.temperatures` value). Log text changes only
   in form: an error now reads `TrueNASCallError('...')` and a string is quoted. A reason that
   cannot be turned into text (a payload nested deeper than the recursion limit) shows as
-  `<unrepresentable list>` instead of aborting the refresh that reports it.
+  `<unrepresentable list: RecursionError>` instead of aborting the refresh that reports it. The
+  same placeholder replaces a server value that cannot be turned into text in the alert-level
+  lines (the alert `uuid`), the invalid-temperature line, the refused-`smb.status` line and the
+  missing-`directoryservices.config` line, so none of them loses its log record.
 - `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
   graph name as a logging argument instead of building it into the message template. A `%` in
   a name would have made the deferred formatting fail, so the record was dropped (with a

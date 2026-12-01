@@ -497,6 +497,27 @@ _WARNED_ALERT_LEVELS_MAX = 64
 _ALERT_LEVEL_REPR_MAX = 100
 
 
+def _log_repr(value: object) -> str:
+    """``repr(value)`` for a log line; an ``Exception`` from it is swallowed.
+
+    Logging formats a record's arguments inside its own error handling, so a
+    value whose ``repr()`` fails (a payload nested deeper than the recursion
+    limit, a ``__repr__`` that raises) only costs that one record. A caller
+    that builds the text itself, before logging, has to keep that property:
+    an exception here would abort the refresh that was only reporting a
+    failure. For a value that is not a scalar (a list or dict from the
+    server, not a dict key), a ``%r`` argument loses its whole record the
+    same way, so pass ``_log_repr(value)`` as a ``%s`` argument instead.
+    """
+    try:
+        return repr(value)
+    except Exception as err:
+        # Whatever went wrong, the failure being reported must still be recorded.
+        # Only class names go into the text: the error's own message can carry
+        # remote text again.
+        return f"<unrepresentable {type(value).__qualname__}: {type(err).__name__}>"
+
+
 def _alert_level(alert: dict[str, Any]) -> str:
     """Return the alert's level, or _ALERT_LEVEL_UNKNOWN if missing/unknown.
 
@@ -513,23 +534,26 @@ def _alert_level(alert: dict[str, Any]) -> str:
         # A pathologically nested value must not abort get_alerts().
         full_repr = f"<deeply nested {type(level).__name__}>"
     level_repr = full_repr[:_ALERT_LEVEL_REPR_MAX]
+    # The uuid is remote text and, unlike a pool or disk id, not a dict key, so
+    # it can be a list or dict nested past the recursion limit.
+    uuid_repr = _log_repr(alert.get("uuid"))
     key = hashlib.sha256(full_repr.encode("utf-8", "surrogatepass")).digest()
     if key in _WARNED_ALERT_LEVELS or (
         len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX
     ):
         _LOGGER.debug(
-            "Unrecognized level %s on alert %r, treating as %s",
+            "Unrecognized level %s on alert %s, treating as %s",
             level_repr,
-            alert.get("uuid"),
+            uuid_repr,
             _ALERT_LEVEL_UNKNOWN,
         )
     else:
         _WARNED_ALERT_LEVELS.add(key)
         _LOGGER.warning(
-            "Unrecognized TrueNAS alert level %s (alert %r), treating as %s; "
+            "Unrecognized TrueNAS alert level %s (alert %s), treating as %s; "
             "please report this at https://github.com/kayl-codes/aiotruenas/issues",
             level_repr,
-            alert.get("uuid"),
+            uuid_repr,
             _ALERT_LEVEL_UNKNOWN,
         )
         if len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX:
@@ -569,25 +593,6 @@ def _aggregate_alerts(active: list[dict[str, Any]]) -> _AlertsMap:
         levels, key=lambda level: _ALERT_LEVEL_RANK.get(level, -1), default=None
     )
     return result
-
-
-def _log_repr(value: object) -> str:
-    """``repr(value)`` for a log line, which can never raise.
-
-    Logging formats a record's arguments inside its own error handling, so a
-    value whose ``repr()`` fails (a payload nested deeper than the recursion
-    limit, a ``__repr__`` that raises) only costs that one record. A caller
-    that builds the text itself, before logging, has to keep that property:
-    an exception here would abort the refresh that was only reporting a
-    failure.
-    """
-    try:
-        return repr(value)
-    except Exception as err:
-        # Whatever went wrong, the failure being reported must still be recorded.
-        # Only class names go into the text: the error's own message can carry
-        # remote text again.
-        return f"<unrepresentable {type(value).__qualname__}: {type(err).__name__}>"
 
 
 class TrueNASState:
@@ -2001,9 +2006,9 @@ class TrueNASState:
             # remote input and must not reach the log unescaped.
             _LOGGER.debug(
                 "'directoryservices.config' is not available on this TrueNAS "
-                "release (code=%r, errname=%r); reporting no directory service",
-                err.code,
-                err.errname,
+                "release (code=%s, errname=%s); reporting no directory service",
+                _log_repr(err.code),
+                _log_repr(err.errname),
             )
         self._ds["directoryservices"] = {}
         # Nothing was fetched this poll, so there is no stale value to report.
@@ -2165,10 +2170,11 @@ class TrueNASState:
         # Logged once at INFO below, not through _note_fallback_outcome()'s
         # warning, but the cached count stays in stale_endpoints for good.
         self._fallback_failing[_KEY_SMB_STATUS] = True
+        # Its message is whatever the server sent, a nested list included.
         _LOGGER.info(
-            "'smb.status' was refused (%r); it needs an API key with the "
+            "'smb.status' was refused (%s); it needs an API key with the "
             "FULL_ADMIN role, so the SMB connection count is no longer queried",
-            err,
+            _log_repr(err),
         )
         return True
 
@@ -2494,10 +2500,13 @@ class TrueNASState:
         mistake visible instead of silently dropping the log line.
 
         A value that belongs in the message (a graph name) goes in ``args``
-        and is filled into the template's leading ``%s`` placeholders --
+        and is filled into the template's leading placeholders --
         ``warning`` gets ``args`` followed by ``reason``, ``recovered`` gets
         ``args`` -- never into the template itself: a ``%`` in an
         interpolated value would break the deferred formatting the same way.
+        ``args`` is for internal text (a graph or method name from this
+        module's constants); text that came from the server belongs in
+        ``reason``, which is logged as a ``repr``.
         """
         if failed:
             if not self._fallback_failing.get(key, False):
@@ -2632,7 +2641,9 @@ class TrueNASState:
                 vals["temperature"] = matched
             else:
                 _LOGGER.debug(
-                    "Invalid temperature value %r for disk uid=%r", matched, uid
+                    "Invalid temperature value %s for disk uid=%r",
+                    _log_repr(matched),
+                    uid,
                 )
 
     async def get_systeminfo(self) -> _SystemInfoMap:
