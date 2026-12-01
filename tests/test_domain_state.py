@@ -7460,6 +7460,30 @@ def test_unrecognized_alert_level_logs_survive_a_uuid_without_a_repr(
     assert "on alert <unrepresentable list: RecursionError>," in repeat[0]
 
 
+def test_repeated_unrecognized_alert_level_does_not_format_the_uuid_without_debug(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeat is logged on every poll, at DEBUG only. While DEBUG is off, the
+    uuid must not be turned into text for a record that is discarded; the first
+    occurrence (a WARNING) formats it once."""
+    monkeypatch.setattr(state_module, "_WARNED_ALERT_LEVELS", set())
+    calls: list[object] = []
+
+    class _CountingRepr:
+        def __repr__(self) -> str:
+            calls.append(self)
+            return "'counted'"
+
+    alert = {"uuid": _CountingRepr(), "level": "SEVERE"}
+    with caplog.at_level(logging.INFO, logger="aiotruenas.domain.state"):
+        state_module._alert_level(alert)
+        assert len(calls) == 1
+        for _ in range(3):
+            state_module._alert_level(alert)
+
+    assert len(calls) == 1
+
+
 async def test_smb_refusal_log_survives_an_error_message_without_a_repr(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

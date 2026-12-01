@@ -21,7 +21,7 @@ import copy
 import hashlib
 from collections.abc import Callable, Hashable, Mapping
 from datetime import UTC, datetime
-from logging import getLogger
+from logging import DEBUG, getLogger
 from typing import Any, TypedDict, cast
 
 from .._errors import is_method_not_found
@@ -534,26 +534,28 @@ def _alert_level(alert: dict[str, Any]) -> str:
         # A pathologically nested value must not abort get_alerts().
         full_repr = f"<deeply nested {type(level).__name__}>"
     level_repr = full_repr[:_ALERT_LEVEL_REPR_MAX]
-    # The uuid is remote text and, unlike a pool or disk id, not a dict key, so
-    # it can be a list or dict nested past the recursion limit.
-    uuid_repr = _log_repr(alert.get("uuid"))
     key = hashlib.sha256(full_repr.encode("utf-8", "surrogatepass")).digest()
+    # The uuid is remote text and, unlike a pool or disk id, not a dict key, so
+    # it can be a list or dict nested past the recursion limit. It is turned
+    # into text only in the branch that logs it, and a repeat (which happens on
+    # every poll) not at all while DEBUG is off.
     if key in _WARNED_ALERT_LEVELS or (
         len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX
     ):
-        _LOGGER.debug(
-            "Unrecognized level %s on alert %s, treating as %s",
-            level_repr,
-            uuid_repr,
-            _ALERT_LEVEL_UNKNOWN,
-        )
+        if _LOGGER.isEnabledFor(DEBUG):
+            _LOGGER.debug(
+                "Unrecognized level %s on alert %s, treating as %s",
+                level_repr,
+                _log_repr(alert.get("uuid")),
+                _ALERT_LEVEL_UNKNOWN,
+            )
     else:
         _WARNED_ALERT_LEVELS.add(key)
         _LOGGER.warning(
             "Unrecognized TrueNAS alert level %s (alert %s), treating as %s; "
             "please report this at https://github.com/kayl-codes/aiotruenas/issues",
             level_repr,
-            uuid_repr,
+            _log_repr(alert.get("uuid")),
             _ALERT_LEVEL_UNKNOWN,
         )
         if len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX:
