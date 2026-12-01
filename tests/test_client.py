@@ -439,6 +439,9 @@ async def test_private_methods_option_error_reply_with_null_id_is_not_fatal(
         r for r in caplog.records if "could not enable private methods" in r.message
     ]
     assert [r.levelno for r in failures] == [logging.WARNING]
+    # The server's error text, not the "has no result" branch of a reply that
+    # lost its ``error``.
+    assert "Invalid Request" in failures[0].getMessage()
 
 
 def test_fake_login_ex_rejects_missing_username() -> None:
