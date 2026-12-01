@@ -65,6 +65,11 @@ class FakeTrueNASServer:
     responses: dict[str, Any | Callable[[list], Any]] = field(default_factory=dict)
     job_states: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     drop_response_for: set[str] = field(default_factory=set)
+    #: Answer these methods with an error reply whose ``id`` is ``null``, as
+    #: JSON-RPC 2.0 prescribes when the server cannot tell which request failed.
+    null_id_error_for: set[str] = field(default_factory=set)
+    #: Raw text frames sent right before the reply to every login request.
+    frames_before_login_reply: list[str] = field(default_factory=list)
     #: Set once a request for that method has reached the server, for tests
     #: that must not act before it did.
     request_seen: defaultdict[str, asyncio.Event] = field(
@@ -184,6 +189,11 @@ class FakeTrueNASServer:
         self.request_seen[method].set()
         self.requests.append(method)
 
+        if method in self.null_id_error_for:
+            error = {"code": -32600, "message": "Invalid Request"}
+            await ws.send(_envelope(None, **{_KEY_ERROR: error}))
+            return
+
         if method in (_LOGIN_LEGACY, _LOGIN_EX):
             await self._handle_login(ws, rpc_id, method, params)
             return
@@ -218,6 +228,8 @@ class FakeTrueNASServer:
             return
         if self.hang_login:
             return
+        for frame in self.frames_before_login_reply:
+            await ws.send(frame)
         if method == _LOGIN_EX:
             await ws.send(_envelope(rpc_id, **self._login_ex_reply(params)))
             return

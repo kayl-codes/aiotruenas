@@ -34,6 +34,11 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   characters. With a value of 0 or less, or above 32768, the padding cannot (reliably) hide
   the key, so the login logs one warning (without the key) that `websockets` DEBUG logging may
   show it.
+- An error reply with `"id": null` during `connect()` (JSON-RPC 2.0 sends it when the server
+  cannot tell which request failed) no longer ends as a timeout. Only one request is in flight
+  there, so the reply counts as its answer and raises `TrueNASCallError` at once (for `auth.me` and `core.set_options` it is handled like any
+  other error reply: logged, the login stays). Notifications
+  and replies of other requests are still skipped.
 
 ## [1.9.0] - 2026-11-03
 

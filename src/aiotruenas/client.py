@@ -51,6 +51,7 @@ _JOB_MISSING_RETRY_LIMIT = 5
 _JSONRPC_VERSION = "2.0"
 _KEY_ERROR = "error"
 _KEY_RESULT = "result"
+_KEY_METHOD = "method"
 _CLOSED_BY_CLIENT = "connection closed by the client"
 _SET_OPTIONS = "core.set_options"
 _PRIVATE_METHODS_OPTION = {"private_methods": True}
@@ -114,6 +115,20 @@ def _normalize_params(params: list | dict | None) -> list | dict:
 _FRAME_PADDING_MIN = 64
 _FRAME_PADDING_CAP = 1 << 15
 _MIN_SAFE_LOG_SIZE = 1
+
+
+def _is_unaddressed_error(message: dict[str, Any]) -> bool:
+    """Return whether ``message`` is a JSON-RPC error reply with ``"id": null``.
+
+    A notification has a ``method``; a reply has none. Only an ``error`` reply
+    whose ``id`` is explicitly ``null`` counts, not one without an ``id``.
+    """
+    return (
+        "id" in message
+        and message["id"] is None
+        and _KEY_METHOD not in message
+        and bool(message.get(_KEY_ERROR))
+    )
 
 
 def _frame_log_is_safe() -> bool:
@@ -333,8 +348,12 @@ class TrueNASClient:
         """Wait for the JSON-RPC response matching ``rpc_id``.
 
         Any message with a different (or missing) ``id`` is an unsolicited
-        server notification/event and is silently skipped. The caller is
-        expected to bound this with ``asyncio.timeout()``.
+        server notification/event and is silently skipped. The one exception
+        is an error reply with ``"id": null``: JSON-RPC 2.0 uses it when the
+        server cannot tell which request failed. Only one request is in
+        flight here, so it can only be the answer to ``rpc_id``. Skipping it
+        would turn a clear error into a timeout. The caller is expected to
+        bound this with ``asyncio.timeout()``.
         """
         while True:
             message = await ws.recv()
@@ -344,7 +363,9 @@ class TrueNASClient:
                 candidate = json.loads(message)
             except json.JSONDecodeError:
                 continue
-            if isinstance(candidate, dict) and candidate.get("id") == rpc_id:
+            if not isinstance(candidate, dict):
+                continue
+            if candidate.get("id") == rpc_id or _is_unaddressed_error(candidate):
                 return candidate
 
     async def _request_before_reader(
