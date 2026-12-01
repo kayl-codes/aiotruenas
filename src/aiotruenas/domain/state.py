@@ -518,7 +518,7 @@ def _alert_level(alert: dict[str, Any]) -> str:
         len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX
     ):
         _LOGGER.debug(
-            "Unrecognized level %s on alert %s, treating as %s",
+            "Unrecognized level %s on alert %r, treating as %s",
             level_repr,
             alert.get("uuid"),
             _ALERT_LEVEL_UNKNOWN,
@@ -526,7 +526,7 @@ def _alert_level(alert: dict[str, Any]) -> str:
     else:
         _WARNED_ALERT_LEVELS.add(key)
         _LOGGER.warning(
-            "Unrecognized TrueNAS alert level %s (alert %s), treating as %s; "
+            "Unrecognized TrueNAS alert level %s (alert %r), treating as %s; "
             "please report this at https://github.com/kayl-codes/aiotruenas/issues",
             level_repr,
             alert.get("uuid"),
@@ -1151,7 +1151,7 @@ class TrueNASState:
         ):
             if available is not None and total is not None:
                 _LOGGER.debug(
-                    "Implausible capacity for pool %s (available=%s, total=%s, "
+                    "Implausible capacity for pool %r (available=%s, total=%s, "
                     "used=%s), reporting it as unknown",
                     uid,
                     available,
@@ -1167,7 +1167,7 @@ class TrueNASState:
             # is available + used by construction): derive allocated so it
             # can't contradict available/usage instead of reporting both.
             _LOGGER.debug(
-                "Inconsistent capacity for pool %s (allocated=%s + free=%s != "
+                "Inconsistent capacity for pool %r (allocated=%s + free=%s != "
                 "size=%s), deriving allocated from size - free",
                 uid,
                 used,
@@ -2144,7 +2144,7 @@ class TrueNASState:
         # warning, but the cached count stays in stale_endpoints for good.
         self._fallback_failing[_KEY_SMB_STATUS] = True
         _LOGGER.info(
-            "'smb.status' was refused (%s); it needs an API key with the "
+            "'smb.status' was refused (%r); it needs an API key with the "
             "FULL_ADMIN role, so the SMB connection count is no longer queried",
             err,
         )
@@ -2292,8 +2292,7 @@ class TrueNASState:
                         disk_map[key] = uid
                     elif disk_map[key] != uid:
                         _LOGGER.debug(
-                            "Disk mapping collision: key '%s' resolves to "
-                            "both %s and %s",
+                            "Disk mapping collision: key %r resolves to both %r and %r",
                             key,
                             disk_map[key],
                             uid,
@@ -2473,10 +2472,14 @@ class TrueNASState:
         """
         if failed:
             if not self._fallback_failing.get(key, False):
+                # ``reason`` is remote input (a server error message, a
+                # malformed payload): log its repr so a newline or control
+                # character in it cannot forge log entries.
+                reason_text = repr(reason)
                 if warning:
-                    _LOGGER.warning(warning, reason)
+                    _LOGGER.warning(warning, reason_text)
                 else:
-                    _LOGGER.warning("Fallback path '%s' failed: %s", key, reason)
+                    _LOGGER.warning("Fallback path '%s' failed: %s", key, reason_text)
                 self._fallback_failing[key] = True
         elif self._fallback_failing.pop(key, False):
             if recovered:
@@ -2591,7 +2594,7 @@ class TrueNASState:
             if matched is None:
                 _LOGGER.debug(
                     "No matching temperature entry in 'disk.temperatures' "
-                    "for disk uid=%s (candidates: %s)",
+                    "for disk uid=%r (candidates: %s)",
                     uid,
                     [key for key in candidates if isinstance(key, str)],
                 )

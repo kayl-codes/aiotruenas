@@ -26,6 +26,14 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ### Fixed
 
+- `TrueNASState` no longer writes server-supplied free text raw into its log, so a newline or
+  control character in it can no longer start a forged log entry. These now show it as a
+  `repr`: the reason in the WARNING that announces a failing endpoint (`Failed to update ...`,
+  `Malformed ... response`: a server error message or payload), the INFO line for a refused
+  `smb.status`, the alert `uuid` in the unrecognized-alert-level lines, the pool id in the pool
+  capacity DEBUG lines, and the disk name and id in the disk-mapping and disk-temperature DEBUG
+  lines. Log text changes only in form: an error now reads `TrueNASCallError('...')` and a
+  string is quoted.
 - The API key no longer appears in websockets' DEBUG frame log. That log shows the first 48 and
   the last 24 characters of each text frame (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), which
   exposed the last characters of the key on the `auth.login_with_api_key` frame. The client's
