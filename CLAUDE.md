@@ -78,6 +78,20 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   side: TrueNAS closes an anonymous connection that sends more than 8 kB). Full SCRAM-SHA-512 /
   channel binding auth is explicitly **out of scope** for this step — a possible later addition, not required
   for TrueNAS 25.04+.
+- **Version cache** (`TrueNASState`): `get_systeminfo()` and the lazy detection in `get_container()`
+  fill the TrueNAS version, which picks the container query API; `state.set_version((major, minor))`
+  sets it from outside and `None` clears it. Both paths await `system.info`, and neither may
+  overwrite a version that was set while it waited. `set_version()` bumps `_version_generation` for
+  every valid version it takes (not for `None`); `get_systeminfo()` compares the counter after its
+  await and skips only the answer's version, and the lazy detection checks whether the cache is
+  still empty (a version set meanwhile wins, and then a failing `system.info` call is only logged
+  at DEBUG). Keep that rule when touching either path.
+- **Server and caller text**: text from the server goes into log lines only as `LazyRepr(value)`
+  with `%s`, and into exception messages as `log_repr(value)` (both in `_logtext.py`;
+  `error_for_log()` and `build_call_error()` in `_errors.py` do it for a JSON-RPC `error`).
+  `TrueNASClient.__init__` rejects a host with a scheme, a path or a control character, and
+  `_url_host()` brackets an IPv6 literal and checks its zone id. The rules for log lines, with their
+  reasons, are in [.github/review-checklist.md](.github/review-checklist.md).
 
 ## Non-goals (see PROMPT.md for full rationale)
 
