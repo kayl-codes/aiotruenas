@@ -3118,8 +3118,9 @@ def test_login_redirect_without_a_repr_still_raises_the_connection_error() -> No
 
 async def test_job_id_without_a_repr_still_raises_the_malformed_error() -> None:
     client = TrueNASClient("nas.local", API_KEY)
+    job_id = _nested_beyond_the_recursion_limit()
     with pytest.raises(TrueNASMalformedResponseError, match="integer job id") as e:
-        await client._wait_for_job(_nested_beyond_the_recursion_limit())
+        await client._wait_for_job(job_id)
     assert "<unrepresentable list: RecursionError>" in str(e.value)
 
 
