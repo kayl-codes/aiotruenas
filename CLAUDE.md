@@ -89,9 +89,10 @@ pytest                  # unit tests against a fake websockets server (tests/fak
 - **Server and caller text**: text from the server goes into log lines only as `LazyRepr(value)`
   with `%s`, and into exception messages as `log_repr(value)` (both in `_logtext.py`;
   `error_for_log()` and `build_call_error()` in `_errors.py` do it for a JSON-RPC `error`).
-  `TrueNASClient.__init__` rejects a host with a scheme, a path or a control character, and
-  `_url_host()` brackets an IPv6 literal and checks its zone id. The rules for log lines, with their
-  reasons, are in [.github/review-checklist.md](.github/review-checklist.md).
+  `TrueNASClient.__init__` rejects an empty host and a host with a scheme, a path or a control
+  character; `_url_host()` brackets an IPv6 literal and checks its zone id, and rejects a space or
+  one of `[]#?@` in any other host. The rules for log lines, with their reasons, are in
+  [.github/review-checklist.md](.github/review-checklist.md).
 
 ## Non-goals (see PROMPT.md for full rationale)
 

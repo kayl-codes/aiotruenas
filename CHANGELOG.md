@@ -5,6 +5,8 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-02
+
 ### Added
 
 - `TrueNASClient(..., username=...)` and the read-only `TrueNASClient.username` property
