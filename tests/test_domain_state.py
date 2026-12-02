@@ -1773,6 +1773,59 @@ def test_set_version_stores_a_plain_tuple() -> None:
     assert state._version == (26, 0)
 
 
+class _LyingInt(int):
+    """An ``int`` whose own conversion and equality disagree with its value."""
+
+    def __int__(self) -> int:
+        return 99
+
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    __hash__ = int.__hash__
+
+
+class _LyingIndexTuple(tuple):
+    """A tuple whose indexing disagrees with its iteration."""
+
+    def __getitem__(self, index: Any) -> Any:
+        return 99
+
+
+def test_set_version_stores_the_value_not_the_subclass_behaviour() -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version((_LyingInt(26), _LyingInt(0)))
+
+    assert state._version == (26, 0)
+    assert [type(part) for part in state._version] == [int, int]
+
+
+def test_set_version_does_not_index_a_tuple_subclass() -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version(_LyingIndexTuple((26, 0)))
+
+    assert state._version == (26, 0)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param((0, 0), id="unknown-version"),
+        pytest.param((-1, 26), id="negative-part"),
+    ],
+)
+def test_set_version_rejects_an_invalid_version_in_disguise(
+    invalid: tuple[int, int],
+) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version((26, 0))
+    disguised = tuple(_LyingInt(part) for part in invalid)
+
+    with pytest.raises(ValueError, match="version must be"):
+        state.set_version(disguised)
+    assert state._version == (26, 0)
+
+
 def _state_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == "aiotruenas.domain.state"]
 

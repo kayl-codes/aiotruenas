@@ -491,19 +491,24 @@ def _parse_version_tuple(version_str: Any) -> tuple[int, int]:
     return (0, 0)
 
 
-def _is_valid_version_tuple(version: Any) -> bool:
-    """Return True if ``version`` is a usable ``(major, minor)`` tuple.
+def _normalize_version_tuple(version: Any) -> tuple[int, int] | None:
+    """Return ``version`` as a plain ``(major, minor)`` tuple, or ``None``.
 
-    Two non-negative ``int`` (``bool`` excluded) other than ``(0, 0)``, which
-    is ``_parse_version_tuple()``'s own "unknown" value and must never be
-    cached as a real version.
+    Usable means two non-negative ``int`` (``bool`` excluded) other than
+    ``(0, 0)``, which is ``_parse_version_tuple()``'s own "unknown" value and
+    must never be cached as a real version. The parts are read once and
+    converted with ``int.__int__`` (the base type's own conversion) before any
+    comparison, so a ``tuple`` or ``int`` subclass with its own ``__getitem__``,
+    ``__int__`` or comparison methods cannot make what was checked differ from
+    what is returned.
     """
-    return (
-        isinstance(version, tuple)
-        and len(version) == 2
-        and all(
-            isinstance(part, int) and not isinstance(part, bool) and part >= 0
-            for part in version
-        )
-        and version != (0, 0)
-    )
+    if not isinstance(version, tuple) or len(version) != 2:
+        return None
+    major, minor = version
+    for part in (major, minor):
+        if not isinstance(part, int) or isinstance(part, bool):
+            return None
+    major, minor = int.__int__(major), int.__int__(minor)
+    if major < 0 or minor < 0 or (major, minor) == (0, 0):
+        return None
+    return major, minor

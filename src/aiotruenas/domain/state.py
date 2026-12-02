@@ -38,11 +38,11 @@ from ._helpers import (
     _has_disk_temp_entries,
     _has_netdata_series_entry,
     _is_finite_number,
-    _is_valid_version_tuple,
     _is_virtual_machine,
     _netdata_interface_throughput,
     _netdata_max_mean,
     _netdata_named_means,
+    _normalize_version_tuple,
     _parse_version_tuple,
     _stable_uptime_epoch,
     _to_int,
@@ -1642,12 +1642,13 @@ class TrueNASState:
         if version is None:
             self._version = None
             return
-        if not _is_valid_version_tuple(version):
+        normalized = _normalize_version_tuple(version)
+        if normalized is None:
             raise ValueError(
                 "version must be a (major, minor) tuple of non-negative "
                 f"integers other than (0, 0) or None, got {version!r}"
             )
-        self._version = (version[0], version[1])
+        self._version = normalized
         self._note_fallback_outcome(
             _KEY_DETECT_VERSION, failed=False, recovered=_VERSION_DETECT_RECOVERED
         )
