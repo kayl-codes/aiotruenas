@@ -71,6 +71,23 @@ and are the reference for these rules; the README's "Semantics" and stale-data p
   already have taken effect on the server, so the client does not resend it on its
   own; that operation's documented handling decides. Flag a done-state change placed
   before the request it depends on.
+- **Server and caller text in log lines:** text that came from the server (an error message, a close reason, a payload, a
+  name or id in a reply) reaches a `_LOGGER` call only as a repr, so a newline or control character in it cannot
+  start a forged log entry. A value that is not a plain `str` (an error, a list or dict, anything nested) goes in as
+  `LazyRepr(value)` (`aiotruenas._logtext`) with a `%s` placeholder: it is turned into text only when the record is
+  emitted, and a value whose `repr()` fails (nested past the recursion limit, a `__repr__` that raises) shows as
+  `<unrepresentable T: ErrClass>` instead of costing the record. A `str` from the server may use `%r` directly.
+  Flag a server value passed raw to a `%s` placeholder, a nested server value inside a `%r` argument, an eager
+  `repr()` / f-string built before the call (it also runs for a disabled level), and server text built into the
+  message template instead of passed as an argument. An exception message that carries server text reaches the
+  log too when the exception is logged (`_LOGGER.exception`, `exc_info=`), as the traceback's last line: build
+  such a message with the server value as `log_repr(value)` (`aiotruenas._logtext`), never raw and never a bare
+  `!r`: `log_repr` is `repr()` that swallows an `Exception`, so a value whose `repr()` fails (nested past the
+  recursion limit) cannot replace the intended exception with a `RecursionError`. An exception that
+  is only raised and never logged by the library is not a log line. A value the caller supplies counts too when it
+  reaches a log call, such as the `host` in the `TrueNAS %s: ...` lines: it is not server text, but a newline in
+  it forges a log entry the same way. Log it as `%r`, or reject control characters where it enters
+  (`TrueNASClient.__init__`); flag a caller value logged raw.
 - **Docs follow behaviour:** a change to what a public method raises, tolerates or returns updates its docstring,
   the README contract text and `CHANGELOG.md` (`[Unreleased]`) in the same PR.
 

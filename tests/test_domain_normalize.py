@@ -7,6 +7,7 @@ tests only — no TrueNAS client/I/O involved.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from types import ModuleType
 from typing import Any
@@ -867,3 +868,18 @@ def test_fill_vals_proc_aborts_group_when_only_name_is_set(ap: ModuleType) -> No
     val_proc = [[{"name": "url"}, {"text": "x"}, {"action": "combine"}, {"text": "y"}]]
     result = ap.fill_vals_proc({"uid-1": {}}, "uid-1", val_proc)
     assert result == {"uid-1": {}}
+
+
+@pytest.mark.parametrize("date", ["bad\nFORGED entry", "bad\rFORGED entry"])
+def test_human_date_to_utc_logs_a_bad_date_as_one_line(
+    ap: ModuleType, date: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The date is text from the server: a newline in it must not start a
+    forged log entry, so the debug line carries its repr."""
+    with caplog.at_level(logging.DEBUG):
+        assert ap.human_date_to_utc(date) is None
+    (record,) = [r for r in caplog.records if "certificate date" in r.getMessage()]
+    message = record.getMessage()
+    assert repr(date) in message
+    assert "\n" not in message
+    assert "\r" not in message

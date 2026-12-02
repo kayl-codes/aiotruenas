@@ -35,6 +35,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+`host` is a bare hostname or IP address, without scheme or path (`truenas.local`, `192.168.1.1`);
+an IPv6 literal (`fe80::1%eth0`) works with or without brackets. `TrueNASClient` raises `ValueError` for a host
+with a scheme or path, for one with a control character (a newline, a tab, ...), because the host
+appears in log lines, and for an IPv6 zone id that is empty or has a space, a non-ASCII character or one of `[]#?@/:%`.
+
 `call()` is a generic RPC surface — pass any TrueNAS JSON-RPC method name and its `params`
 (list or dict). Long-running operations that return a job id (scrub, replication, dataset
 lock/unlock, ...) can be polled automatically with `job=True`:
@@ -128,6 +133,18 @@ Supported endpoints so far: `get_pool()`, `get_dataset()`, `get_cloudsync()`, `g
 `get_systeminfo()`, `get_systemstats()`. This covers the full endpoint set migrated from consumer
 integrations' own normalization code — see [MIGRATION_PLAN.md](MIGRATION_PLAN.md) for details and
 history.
+
+`get_container()` chooses `container.query` (TrueNAS 26.0+) or `virt.instance.query` from the
+TrueNAS version, which `TrueNASState` caches. The cache survives reconnects of the client, so after
+a TrueNAS upgrade it stays stale until `get_systeminfo()` runs again or `set_version()` replaces it.
+A caller that does not call `get_systeminfo()` can update it with `state.set_version((26, 0))`;
+`state.set_version(None)` clears it, so the next `get_container()` detects the version again, unless
+a `get_systeminfo()` call that was already waiting for `system.info` answers first: its version is
+cached then. Apart from `None`, anything but a
+`(major, minor)` tuple of non-negative `int` (`bool` excluded) other than `(0, 0)` raises
+`ValueError` and leaves the cache as it was. A version set while `get_systeminfo()` waits for
+`system.info` takes precedence over that older answer: the call applies the rest of the answer but
+not its version.
 
 `get_arc()`/`get_ups()`/`get_alerts()`/`get_smb()`/`get_update()`/`get_systeminfo()` are the
 exception to the dict-keyed-by-id shape above: they have no natural object id and instead return a

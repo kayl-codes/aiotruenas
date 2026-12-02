@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
 import ssl
@@ -15,14 +16,20 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 from websockets.frames import Frame
 from websockets.protocol import State
 
-from ._errors import build_call_error, classify_connect_exception, is_method_not_found
+from ._errors import (
+    ERROR_LOG_LIMIT,
+    build_call_error,
+    classify_connect_exception,
+    error_for_log,
+    is_method_not_found,
+)
+from ._logtext import LazyRepr, log_repr
 from .exceptions import (
     TrueNASAuthenticationError,
     TrueNASCallError,
     TrueNASCallTimeoutError,
     TrueNASConnectionClosedError,
     TrueNASConnectionError,
-    TrueNASError,
     TrueNASMalformedResponseError,
 )
 
@@ -231,11 +238,50 @@ def _check_login_ex_result(result: Any) -> None:
         # the client to the active one.
         raise TrueNASConnectionError(
             "TrueNAS redirected the login to another controller "
-            f"({result.get('urls')!r}); connect to the active controller"
+            f"({log_repr(result.get('urls'))}); connect to the active controller"
         )
     raise TrueNASMalformedResponseError(
         f"unexpected response_type {response_type!r} from {_LOGIN_EX!r}"
     )
+
+
+#: Characters a zone id may not have: they delimit the parts of a URL.
+_ZONE_ID_RESERVED_CHARS = "[]#?@/:%"
+
+
+def _url_host(host: str) -> str:
+    """Return ``host`` as it goes into a URL: an IPv6 literal gets its brackets.
+
+    Only text that parses as an IPv6 address (a zone id such as ``%eth0``
+    included) is bracketed. A name with a colon in it (``"nas:8443"``) is left
+    alone, as is a host that already has its brackets.
+
+    The address is parsed without its zone id, which is checked here:
+    ``ipaddress`` takes any text as a zone id, but one with a character such as
+    ``]``, ``#``, ``?``, ``@`` or a space cannot sit inside the brackets of a
+    URL. An empty zone id (``"fe80::1%"``) is no use either. Such a host, with
+    or without brackets, raises ``ValueError`` instead of failing later in
+    :meth:`TrueNASClient.connect`. Any other printable ASCII character is
+    accepted (``eth0``, ``br-lan``, ``eth0.100``, ``12``, ``a+b``): Linux
+    allows all of them in an interface name except ``/``, ``:`` and white
+    space, and ``%`` (escaped as ``%25`` in a URL, RFC 6874) is not supported.
+    """
+    bracketed = host.startswith("[") and host.endswith("]")
+    address, has_zone, zone_id = (host[1:-1] if bracketed else host).partition("%")
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return host
+    if has_zone and not (
+        zone_id
+        and all("!" <= c <= "~" and c not in _ZONE_ID_RESERVED_CHARS for c in zone_id)
+    ):
+        raise ValueError(
+            "Invalid host value. The zone id of an IPv6 address must not be empty "
+            "and may only have printable ASCII characters other than spaces and "
+            f"'{_ZONE_ID_RESERVED_CHARS}', got {host!r}"
+        )
+    return host if bracketed else f"[{host}]"
 
 
 class TrueNASClient:
@@ -261,7 +307,14 @@ class TrueNASClient:
 
         ``host`` must be a bare hostname or IP address, without scheme or
         path (e.g. ``"truenas.local"``), to avoid building a malformed
-        WebSocket URL.
+        WebSocket URL. An IPv6 literal (``"::1"``, ``"fe80::1%eth0"``) may be
+        given with or without brackets; the client brackets it in the URL. A
+        zone id may not be empty and may only have printable ASCII characters
+        other than spaces and ``[]#?@/:%``, anything else raises
+        ``ValueError``. A host with a control character (a newline, a
+        tab, ...) raises
+        ``ValueError`` too: the host appears in log lines, where a newline
+        would start a forged entry.
 
         ``username`` is the TrueNAS user that owns ``api_key``. With it, the
         login uses ``auth.login_ex`` (mechanism ``API_KEY_PLAIN``), which
@@ -274,6 +327,11 @@ class TrueNASClient:
                 "Invalid host value. Expected a bare hostname or IP address "
                 'without scheme or path (for example, "truenas.local" or "192.168.1.1")'
             )
+        if not host.isprintable():
+            raise ValueError(
+                "Invalid host value. Expected a bare hostname or IP address "
+                "without control characters"
+            )
 
         self._host = host
         self._api_key = api_key
@@ -283,7 +341,8 @@ class TrueNASClient:
         self._query_timeout = query_timeout
 
         scheme = "wss" if use_tls else "ws"
-        netloc = host if port is None else f"{host}:{port}"
+        url_host = _url_host(host)
+        netloc = url_host if port is None else f"{url_host}:{port}"
         self._url = f"{scheme}://{netloc}/api/current"
 
         self._ssl_context: ssl.SSLContext | None = None
@@ -501,8 +560,12 @@ class TrueNASClient:
         lost connection raises like the login does.
         """
         response = await self._request_before_reader(ws, _AUTH_ME, [], what=_AUTH_ME)
+        reason: object
         if response.get(_KEY_ERROR):
-            reason = str(build_call_error(response[_KEY_ERROR]))
+            # The error is server data of any shape: log its reason as a repr,
+            # without first building an exception from it (``str()`` of a
+            # deeply nested list would raise and abort the login).
+            reason = error_for_log(response[_KEY_ERROR])
         else:
             result = response.get(_KEY_RESULT)
             owner = result.get("pw_name") if isinstance(result, dict) else None
@@ -525,16 +588,22 @@ class TrueNASClient:
             ws, _SET_OPTIONS, [_PRIVATE_METHODS_OPTION], what=_SET_OPTIONS
         )
         if response.get(_KEY_ERROR):
-            self._log_private_methods_failure(build_call_error(response[_KEY_ERROR]))
+            self._log_private_methods_failure(error_for_log(response[_KEY_ERROR]))
         elif _KEY_RESULT not in response:
             self._log_private_methods_failure(
-                TrueNASMalformedResponseError(
-                    f"response for {_SET_OPTIONS!r} has no result"
+                LazyRepr(
+                    TrueNASMalformedResponseError(
+                        f"response for {_SET_OPTIONS!r} has no result"
+                    )
                 )
             )
 
-    def _log_private_methods_failure(self, err: TrueNASError) -> None:
-        """Log a rejected ``core.set_options`` once as a warning, then at DEBUG."""
+    def _log_private_methods_failure(self, err: LazyRepr) -> None:
+        """Log a rejected ``core.set_options`` once as a warning, then at DEBUG.
+
+        ``err`` is the server's error reason (`error_for_log`) or an exception
+        the client built, wrapped in `LazyRepr`. It is only logged.
+        """
         log = _LOGGER.debug if self._private_methods_warned else _LOGGER.warning
         self._private_methods_warned = True
         log(
@@ -582,10 +651,12 @@ class TrueNASClient:
             reason = getattr(getattr(exc, "code", None), "name", None) or getattr(
                 exc, "reason", None
             )
+            # The server chooses the close reason, so it is logged as a repr.
+            detail = reason or str(exc)
             _LOGGER.warning(
                 "TrueNAS websocket connection closed (%s): %s",
                 exc.__class__.__name__,
-                reason or str(exc) or "no reason provided",
+                LazyRepr(detail) if detail else "no reason provided",
             )
             return None, exc
         except Exception as exc:  # noqa: BLE001
@@ -813,7 +884,7 @@ class TrueNASClient:
                     _SET_OPTIONS, [_PRIVATE_METHODS_OPTION], expected_ws=ws
                 )
             except (TrueNASCallError, TrueNASMalformedResponseError) as err:
-                self._log_private_methods_failure(err)
+                self._log_private_methods_failure(LazyRepr(err, limit=ERROR_LOG_LIMIT))
             # Not reached if cancelled, timed out or the connection was lost:
             # the next call on this connection sends it again.
             if self._ws is ws:
@@ -1057,7 +1128,7 @@ class TrueNASClient:
     async def _wait_for_job(self, job_id: Any) -> Any:
         if not isinstance(job_id, int) or isinstance(job_id, bool):
             raise TrueNASMalformedResponseError(
-                f"job=True expected an integer job id, got {job_id!r}"
+                f"job=True expected an integer job id, got {log_repr(job_id)}"
             )
 
         missing_count = 0
@@ -1118,7 +1189,8 @@ class TrueNASClient:
             )
             if not isinstance(result, str):
                 raise TrueNASMalformedResponseError(
-                    f"core.subscribe returned non-string subscription id: {result!r}"
+                    "core.subscribe returned non-string subscription id: "
+                    f"{log_repr(result)}"
                 )
             if self._ws is not ws:
                 # The detach already ended the queue and untracked it.

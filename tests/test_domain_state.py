@@ -6,8 +6,10 @@ import asyncio
 import copy
 import itertools
 import logging
+import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 from fake_server import FakeTrueNASServer
@@ -1649,6 +1651,615 @@ async def test_detect_version_logs_warning_and_retries_on_unparsable_version(
     assert "version" in warnings[0].getMessage().lower()
     assert "not-a-version" in warnings[0].getMessage()
     assert len(recoveries) == 1
+
+
+_VERSION_GATED_METHODS = {"system.info", "virt.instance.query", "container.query"}
+
+
+def _version_server(system_info: Any) -> FakeTrueNASServer:
+    return FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "system.info": system_info,
+            "virt.instance.query": [],
+            "container.query": [],
+        },
+    )
+
+
+def _version_gated_calls(server: FakeTrueNASServer) -> list[str]:
+    """The requests ``get_container()`` and its version detection made."""
+    return [m for m in server.requests if m in _VERSION_GATED_METHODS]
+
+
+@pytest.mark.parametrize(
+    ("version", "expected_query"),
+    [
+        ((25, 10), "virt.instance.query"),
+        ((26, 0), "container.query"),
+        ((26, 4), "container.query"),
+    ],
+)
+async def test_set_version_before_first_get_container_skips_detection(
+    version: tuple[int, int], expected_query: str
+) -> None:
+    async with _version_server({"version": "TrueNAS-25.10.0"}) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            state.set_version(version)
+            await state.get_container()
+
+    assert _version_gated_calls(server) == [expected_query]
+
+
+async def test_set_version_after_detection_switches_container_api() -> None:
+    """The upgrade case: a cache detected as 25.10 must follow a TrueNAS
+    upgrade to 26.0 once the caller reports it."""
+    async with _version_server({"version": "TrueNAS-25.10.0"}) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            await state.get_container()
+            state.set_version((26, 0))
+            await state.get_container()
+
+    assert _version_gated_calls(server) == [
+        "system.info",
+        "virt.instance.query",
+        "container.query",
+    ]
+
+
+async def test_set_version_none_makes_next_get_container_detect_again() -> None:
+    async with _version_server({"version": "TrueNAS-25.10.0"}) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            await state.get_container()
+            server.responses["system.info"] = {"version": "TrueNAS-26.1.0"}
+            state.set_version(None)
+            await state.get_container()
+
+    assert _version_gated_calls(server) == [
+        "system.info",
+        "virt.instance.query",
+        "system.info",
+        "container.query",
+    ]
+    assert state._version == (26, 1)
+
+
+@pytest.mark.parametrize("cached", [None, (25, 10)], ids=["empty", "cached"])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        (0, 0),
+        (26,),
+        (26, 0, 1),
+        (-1, 0),
+        (26, -1),
+        ("26", 0),
+        (True, 0),
+        (26, True),
+        (True, True),
+        (26.0, 0),
+        "26.0",
+        [26, 0],
+    ],
+    ids=repr,
+)
+def test_set_version_rejects_invalid_value_and_keeps_cache(
+    invalid: Any, cached: tuple[int, int] | None
+) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version(cached)
+
+    with pytest.raises(ValueError, match="version"):
+        state.set_version(invalid)
+
+    assert state._version == cached
+
+
+def test_set_version_stores_a_plain_tuple() -> None:
+    class Version(NamedTuple):
+        major: int
+        minor: int
+
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version(Version(26, 0))
+
+    assert type(state._version) is tuple
+    assert state._version == (26, 0)
+
+
+class _LyingInt(int):
+    """An ``int`` whose own conversion and equality disagree with its value."""
+
+    def __int__(self) -> int:
+        return 99
+
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    __hash__ = int.__hash__
+
+
+class _LyingTuple(tuple):
+    """A tuple whose indexing, iteration and length disagree with its content."""
+
+    def __getitem__(self, index: Any) -> Any:
+        return 99
+
+    def __iter__(self) -> Any:
+        return iter((99, 99))
+
+    def __len__(self) -> int:
+        raise RuntimeError("the length of the subclass must not be asked")
+
+
+def test_set_version_stores_the_value_not_the_subclass_behaviour() -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version((_LyingInt(26), _LyingInt(0)))
+
+    assert state._version == (26, 0)
+    assert [type(part) for part in state._version] == [int, int]
+
+
+def test_set_version_reads_a_tuple_subclass_from_its_storage() -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version(_LyingTuple((26, 0)))
+
+    assert state._version == (26, 0)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param((0, 0), id="unknown-version"),
+        pytest.param((-1, 26), id="negative-part"),
+    ],
+)
+def test_set_version_rejects_an_invalid_version_in_disguise(
+    invalid: tuple[int, int],
+) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version((26, 0))
+    disguised = tuple(_LyingInt(part) for part in invalid)
+
+    with pytest.raises(ValueError, match="version must be"):
+        state.set_version(disguised)
+    assert state._version == (26, 0)
+
+
+def _spoofing(reported: type) -> Any:
+    """An object that reports ``reported`` as its ``__class__``."""
+
+    class Spoof:
+        @property
+        def __class__(self) -> Any:
+            return reported
+
+    return Spoof()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param(_spoofing(tuple), id="value"),
+        pytest.param((_spoofing(int), 0), id="first-part"),
+        pytest.param((26, _spoofing(int)), id="second-part"),
+    ],
+)
+def test_set_version_rejects_an_object_that_spoofs_its_class(invalid: Any) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version((26, 0))
+
+    with pytest.raises(ValueError, match="version must be"):
+        state.set_version(invalid)
+    assert state._version == (26, 0)
+
+
+class _BrokenRepr:
+    def __repr__(self) -> str:
+        raise RuntimeError("the repr of the rejected value must not escape")
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param(_BrokenRepr(), id="value"),
+        pytest.param((_BrokenRepr(), 0), id="part"),
+    ],
+)
+def test_set_version_rejects_a_value_whose_repr_raises(invalid: Any) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version((26, 0))
+
+    with pytest.raises(ValueError, match="version must be") as excinfo:
+        state.set_version(invalid)
+    assert "unrepresentable" in str(excinfo.value)
+    assert state._version == (26, 0)
+
+
+def _state_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "aiotruenas.domain.state"]
+
+
+def _recoveries(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in _state_records(caplog)
+        if r.levelno == logging.DEBUG and "recovered" in r.getMessage()
+    ]
+
+
+def test_set_version_logs_no_recovery_without_a_failing_state(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state.set_version((26, 0))
+        state.set_version((26, 0))
+        state.set_version(None)
+
+    assert not _state_records(caplog)
+
+
+async def test_set_version_resolves_failing_version_detection_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A valid version ends a pending failing state of the version detection
+    (one "recovered" line, like ``get_systeminfo()``); ``None`` and an
+    invalid value leave it."""
+    async with _version_server(None) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_container()
+                state.set_version(None)
+                with pytest.raises(ValueError, match="version"):
+                    state.set_version((0, 0))
+                assert not _recoveries(caplog)
+                assert state._fallback_failing.get("detect_version")
+
+                state.set_version((26, 0))
+                state.set_version((26, 0))
+                await state.get_container()
+
+    warnings = [r for r in _state_records(caplog) if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert len(_recoveries(caplog)) == 1
+    assert not state._fallback_failing.get("detect_version")
+    assert _version_gated_calls(server) == [
+        "system.info",
+        "virt.instance.query",
+        "container.query",
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"version": "TrueNAS-25.10.0"}, None],
+    ids=["valid-answer", "malformed-answer"],
+)
+async def test_set_version_during_pending_detection_wins_over_the_answer(
+    answer: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``set_version()`` runs while the lazy detection waits for
+    ``system.info``: the older answer must neither overwrite the cache nor
+    pick the API (nor, if malformed, warn)."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return answer
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                task = asyncio.ensure_future(state.get_container())
+                try:
+                    await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+                    state.set_version((26, 0))
+                finally:
+                    release.set()
+                await asyncio.wait_for(task, 5)
+
+    assert _version_gated_calls(server) == ["system.info", "container.query"]
+    assert state._version == (26, 0)
+    assert not state._fallback_failing.get("detect_version")
+    assert not [r for r in _state_records(caplog) if r.levelno >= logging.WARNING]
+
+
+_SYSTEM_INFO_ERROR = {"error": {"code": -32000, "message": "boom"}}
+
+
+async def test_set_version_during_pending_detection_survives_a_failing_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The ``system.info`` call raises, but ``set_version()`` supplied a
+    usable version while it waited: ``get_container()`` must use it instead
+    of failing, and the skipped error stays visible at DEBUG."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return _SYSTEM_INFO_ERROR
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                task = asyncio.ensure_future(state.get_container())
+                try:
+                    await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+                    state.set_version((26, 0))
+                finally:
+                    release.set()
+                await asyncio.wait_for(task, 5)
+
+    assert _version_gated_calls(server) == ["system.info", "container.query"]
+    debug = [r for r in _state_records(caplog) if r.levelno == logging.DEBUG]
+    assert any(
+        "version set meanwhile" in r.getMessage() and "boom" in r.getMessage()
+        for r in debug
+    )
+    assert not [r for r in _state_records(caplog) if r.levelno >= logging.WARNING]
+
+
+async def test_set_version_none_during_pending_detection_still_raises_the_error() -> (
+    None
+):
+    """A version set and cleared again while the call waits leaves nothing to
+    fall back on, so the error of the ``system.info`` call propagates."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return _SYSTEM_INFO_ERROR
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            task = asyncio.ensure_future(state.get_container())
+            try:
+                await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+                state.set_version((26, 0))
+                state.set_version(None)
+            finally:
+                release.set()
+            with pytest.raises(TrueNASCallError):
+                await asyncio.wait_for(task, 5)
+
+    assert _version_gated_calls(server) == ["system.info"]
+    assert state._version is None
+
+
+async def test_failing_detection_call_still_raises_without_a_version() -> None:
+    """With nothing set meanwhile, an error of the ``system.info`` call
+    propagates as before, and no API query follows."""
+    async with _version_server(_SYSTEM_INFO_ERROR) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with pytest.raises(TrueNASCallError):
+                await state.get_container()
+
+    assert _version_gated_calls(server) == ["system.info"]
+    assert state._version is None
+
+
+async def test_set_version_none_during_pending_detection_keeps_the_answer() -> None:
+    """Clearing the cache while the detection waits is a no-op: its answer is
+    a fresh detection and is cached (documented on ``set_version()``)."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return {"version": "TrueNAS-25.10.0"}
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            task = asyncio.ensure_future(state.get_container())
+            try:
+                await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+                state.set_version(None)
+            finally:
+                release.set()
+            await asyncio.wait_for(task, 5)
+
+    assert _version_gated_calls(server) == ["system.info", "virt.instance.query"]
+    assert state._version == (25, 10)
+
+
+_PENDING_SYSTEM_INFO = {
+    "version": "TrueNAS-25.10.0",
+    "hostname": "truenas",
+    "system_manufacturer": "iXsystems",
+    "system_product": "TrueNAS Mini",
+}
+
+
+_REJECTED = (0, 0)  # set_version() raises ValueError for it
+
+
+async def _get_systeminfo_with(
+    answer: Any,
+    *actions: tuple[int, int] | None,
+    before: tuple[int, int] | None = None,
+) -> tuple[TrueNASState, dict[str, Any]]:
+    """Run ``get_systeminfo()`` while it waits for ``system.info``, calling
+    ``set_version()`` with each of ``actions`` meanwhile (``before``, if
+    given, is set first, ahead of the call)."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return answer
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            if before is not None:
+                state.set_version(before)
+            task = asyncio.ensure_future(state.get_systeminfo())
+            try:
+                await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+                for version in actions:
+                    if version == _REJECTED:
+                        with pytest.raises(ValueError):
+                            state.set_version(version)
+                    else:
+                        state.set_version(version)
+            finally:
+                release.set()
+            result = await asyncio.wait_for(task, 5)
+    return state, result
+
+
+async def test_set_version_during_pending_get_systeminfo_wins_over_the_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``set_version()`` runs while ``get_systeminfo()`` waits for
+    ``system.info``: the older answer must not overwrite the version, but
+    the rest of it is applied."""
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state, result = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, (26, 0))
+
+    assert state._version == (26, 0)
+    assert result["hostname"] == "truenas"
+    assert not state._fallback_failing.get("detect_version")
+    assert not [r for r in _state_records(caplog) if r.levelno >= logging.WARNING]
+    assert any(
+        "Ignoring the 'system.info' version" in r.getMessage()
+        for r in _state_records(caplog)
+        if r.levelno == logging.DEBUG
+    )
+
+
+async def test_get_systeminfo_replaces_a_version_set_before_the_call() -> None:
+    """Only a version set *while* the call waits is protected: one set
+    earlier is an older fact than the answer that follows it."""
+    async with _version_server(_PENDING_SYSTEM_INFO) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            state.set_version((26, 0))
+            await state.get_systeminfo()
+
+    assert state._version == (25, 10)
+
+
+async def test_set_version_none_during_pending_get_systeminfo_keeps_the_answer() -> (
+    None
+):
+    """Clearing the cache while the call waits asks for a fresh detection,
+    and the answer is one (like the lazy detection, documented on
+    ``set_version()``)."""
+    state, _ = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, None, before=(26, 0))
+
+    assert state._version == (25, 10)
+
+
+async def test_set_version_then_none_during_pending_get_systeminfo_stays_cleared() -> (
+    None
+):
+    """A version set and cleared again while the call waits still counts as
+    a newer word than the answer: the cache stays cleared and the next
+    ``get_container()`` detects the version on its own."""
+    state, result = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, (26, 0), None)
+
+    assert state._version is None
+    assert result["hostname"] == "truenas"
+
+
+async def test_set_version_then_none_during_pending_get_systeminfo_does_not_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The skipped answer's unparsable ``version`` has nothing left to warn
+    about: the caller cleared the cache, and the next detection reports
+    on its own."""
+    answer = {**_PENDING_SYSTEM_INFO, "version": "unparsable"}
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state, result = await _get_systeminfo_with(answer, (26, 0), None)
+
+    assert state._version is None
+    assert result["hostname"] == "truenas"
+    assert not state._fallback_failing.get("detect_version")
+    assert not [r for r in _state_records(caplog) if r.levelno >= logging.WARNING]
+
+
+async def test_rejected_set_version_during_pending_get_systeminfo_keeps_answer() -> (
+    None
+):
+    """A value ``set_version()`` rejects supplies no version, so it must not
+    make the pending answer skip its own."""
+    state, _ = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, _REJECTED)
+
+    assert state._version == (25, 10)
+
+
+async def test_last_set_version_during_pending_get_systeminfo_wins() -> None:
+    state, _ = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, (26, 0), (26, 1))
+
+    assert state._version == (26, 1)
+
+
+async def test_set_version_during_pending_get_systeminfo_after_an_earlier_one() -> None:
+    """The counter keeps counting: a version set while the call waits is
+    detected even if one was set before the call as well."""
+    state, _ = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, (26, 1), before=(26, 0))
+
+    assert state._version == (26, 1)
+
+
+async def test_none_during_pending_get_systeminfo_still_warns_on_unparsable_version(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A plain clear leaves the answer's version in play, so an unparsable
+    one is reported as the failed detection it is."""
+    answer = {**_PENDING_SYSTEM_INFO, "version": "unparsable"}
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state, _ = await _get_systeminfo_with(answer, None, before=(26, 0))
+
+    assert state._version is None
+    assert state._fallback_failing.get("detect_version")
+    assert [r for r in _state_records(caplog) if r.levelno == logging.WARNING]
+
+
+async def test_get_systeminfo_waiting_for_the_lock_reads_the_version_after_it() -> None:
+    """A version set while another ``get_systeminfo()`` holds the lock is
+    older than the request of the call that waits for it, so that call's
+    answer replaces it."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return _PENDING_SYSTEM_INFO
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            first = asyncio.ensure_future(state.get_systeminfo())
+            second = asyncio.ensure_future(state.get_systeminfo())
+            try:
+                await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+                state.set_version((26, 0))
+            finally:
+                release.set()
+            await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+    assert state._version == (25, 10)
 
 
 async def test_get_app_derives_running_and_catalog_update_available() -> None:
@@ -7238,3 +7849,685 @@ async def test_stale_endpoints_mapping_values_are_real_ds_keys() -> None:
 
     mapped = set(state_module._FALLBACK_KEY_ENDPOINTS.values())
     assert mapped <= set(state.ds)
+
+
+# --- remote text in the state layer's log lines --------------------------
+
+_FORGED = "boom\nFORGED entry"
+
+
+def _state_log_messages(
+    caplog: pytest.LogCaptureFixture, level: int, needle: str
+) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "aiotruenas.domain.state"
+        and r.levelno == level
+        and needle in r.getMessage()
+    ]
+
+
+def _assert_single_escaped_line(message: str) -> None:
+    """The remote text is still readable, but as one line: its newline is
+    escaped, so it cannot start a forged log entry."""
+    assert "\n" not in message
+    assert "\\n" in message
+    assert "FORGED" in message
+
+
+@pytest.mark.parametrize(
+    ("response", "needle"),
+    [
+        (
+            {
+                "error": {
+                    "code": -32603,
+                    "message": _FORGED,
+                    "data": {"error": 1, "errname": "EFAULT", "reason": None},
+                }
+            },
+            "Failed to update SMB connection count",
+        ),
+        (_FORGED, "Malformed 'smb.status' response"),
+    ],
+    ids=["error-message", "malformed-string"],
+)
+async def test_failure_warning_escapes_remote_text(
+    response: Any, needle: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The failing-transition WARNING shows the server's error message or a
+    malformed string payload as an escaped repr, not as raw lines."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"core.set_options": {}, "smb.status": response},
+    ) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_smb()
+
+    messages = _state_log_messages(caplog, logging.WARNING, needle)
+    assert len(messages) == 1
+    _assert_single_escaped_line(messages[0])
+
+
+async def test_eacces_info_line_escapes_remote_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    refused = {
+        "error": {
+            "code": -32603,
+            "message": _FORGED,
+            "data": {"error": 13, "errname": "EACCES", "reason": None},
+        }
+    }
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"core.set_options": {}, "smb.status": refused},
+    ) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_smb()
+
+    messages = _state_log_messages(caplog, logging.INFO, "FULL_ADMIN")
+    assert len(messages) == 1
+    _assert_single_escaped_line(messages[0])
+
+
+async def test_unrecognized_alert_level_logs_escape_the_alert_uuid(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The alert uuid is remote text too: both the first-seen WARNING and the
+    repeat DEBUG line show it escaped."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "alert.list": [
+                {"uuid": "a1\nFORGED entry", "level": "SEVERE"},
+                {"uuid": "a2\nFORGED entry", "level": "SEVERE"},
+            ]
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_alerts()
+
+    first_seen = _state_log_messages(caplog, logging.WARNING, "alert level")
+    repeat = _state_log_messages(caplog, logging.DEBUG, "Unrecognized level")
+    assert len(first_seen) == len(repeat) == 1
+    _assert_single_escaped_line(first_seen[0])
+    _assert_single_escaped_line(repeat[0])
+    # Still the repr of a string: quoted, not a bare ``str()``.
+    assert "(alert 'a1\\nFORGED entry')" in first_seen[0]
+    assert "on alert 'a2\\nFORGED entry'," in repeat[0]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        _FORGED,
+        _FORGED.replace("\n", "\r"),
+        _FORGED.replace("\n", "\x1b[2K"),
+        ("model", _FORGED),
+        {"k": _FORGED},
+        TrueNASCallError(_FORGED),
+    ],
+    ids=["newline", "carriage-return", "escape-sequence", "tuple", "dict", "error"],
+)
+@pytest.mark.parametrize(
+    "template", ["Custom failure: %s", ""], ids=["warning", "generic"]
+)
+async def test_note_fallback_outcome_logs_any_reason_as_one_escaped_line(
+    reason: object, template: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both branches (a caller's ``warning`` template and the generic
+    "Fallback path" line) log the reason by repr, whatever its type."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state._note_fallback_outcome("k", failed=True, warning=template, reason=reason)
+
+    messages = _state_log_messages(caplog, logging.WARNING, "")
+    assert len(messages) == 1
+    assert "FORGED" in messages[0]
+    assert all(ch not in messages[0] for ch in "\n\r\x1b")
+
+
+class _BrokenRepr:
+    def __repr__(self) -> str:
+        raise ValueError("no repr")
+
+
+class _CountingRepr:
+    """Counts how often it is turned into text."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def __repr__(self) -> str:
+        self.count += 1
+        return "'counted'"
+
+
+def _nested_beyond_the_recursion_limit() -> list[Any]:
+    value: list[Any] = []
+    for _ in range(sys.getrecursionlimit() * 100):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ("make_reason", "placeholder"),
+    [
+        (_nested_beyond_the_recursion_limit, "<unrepresentable list: RecursionError>"),
+        (_BrokenRepr, "<unrepresentable _BrokenRepr: ValueError>"),
+    ],
+    ids=["too-deeply-nested", "repr-raises"],
+)
+@pytest.mark.parametrize(
+    ("template", "prefix"),
+    [("Custom failure: %s", "Custom failure: "), ("", "Fallback path 'k' failed: ")],
+    ids=["warning", "generic"],
+)
+async def test_note_fallback_outcome_survives_a_reason_without_a_repr(
+    make_reason: Callable[[], object],
+    placeholder: str,
+    template: str,
+    prefix: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The reason is turned into text here, before logging, so a value whose
+    ``repr()`` fails must not abort the refresh that only reports it: the
+    failure is still recorded and warned about once, with a placeholder that
+    names the type and the error class (never the error's text). Both
+    branches (a caller's template and the generic line) share that text."""
+    reason = make_reason()
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        for _ in range(2):
+            state._note_fallback_outcome(
+                "k", failed=True, warning=template, reason=reason
+            )
+
+    messages = _state_log_messages(caplog, logging.WARNING, "")
+    assert messages == [f"{prefix}{placeholder}"]
+    assert state._fallback_failing["k"] is True
+
+
+def test_unrecognized_alert_level_logs_survive_a_uuid_without_a_repr(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An alert uuid is not a dict key, so it can be a list nested past the
+    recursion limit. A ``%r`` argument would lose the record when logging
+    formats it; both the WARNING and the repeat DEBUG line must still appear."""
+    monkeypatch.setattr(state_module, "_WARNED_ALERT_LEVELS", set())
+    alert = {"uuid": _nested_beyond_the_recursion_limit(), "level": "SEVERE"}
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state_module._alert_level(alert)
+        state_module._alert_level(alert)
+
+    first_seen = _state_log_messages(caplog, logging.WARNING, "alert level")
+    repeat = _state_log_messages(caplog, logging.DEBUG, "Unrecognized level")
+    assert len(first_seen) == len(repeat) == 1
+    assert "(alert <unrepresentable list: RecursionError>)" in first_seen[0]
+    assert "on alert <unrepresentable list: RecursionError>," in repeat[0]
+
+
+def test_repeated_unrecognized_alert_level_does_not_format_the_uuid_without_debug(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeat is logged on every poll, at DEBUG only. While DEBUG is off, the
+    uuid must not be turned into text for a record that is discarded; the first
+    occurrence (a WARNING) is emitted, so it is."""
+    monkeypatch.setattr(state_module, "_WARNED_ALERT_LEVELS", set())
+    calls = _CountingRepr()
+
+    alert = {"uuid": calls, "level": "SEVERE"}
+    with caplog.at_level(logging.INFO, logger="aiotruenas.domain.state"):
+        state_module._alert_level(alert)
+        after_warning = calls.count
+        for _ in range(3):
+            state_module._alert_level(alert)
+
+    assert after_warning >= 1
+    assert calls.count == after_warning
+
+
+async def test_invalid_temperature_log_formats_the_value_only_when_emitted(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The invalid-temperature line is DEBUG and repeats on every poll: with
+    DEBUG off, the server's value is not turned into text."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._ds["disk"] = {"u1": {"name": "sda"}}
+    value = _CountingRepr()
+
+    async def call(method: str, params: Any = None, **_: Any) -> Any:
+        return {"sda": value}
+
+    monkeypatch.setattr(client, "call", call)
+    with caplog.at_level(logging.INFO, logger="aiotruenas.domain.state"):
+        await state._fallback_disk_temperatures(["u1"])
+    assert value.count == 0
+
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        await state._fallback_disk_temperatures(["u1"])
+    assert value.count >= 1
+    assert _state_log_messages(caplog, logging.DEBUG, "Invalid temperature")
+
+
+async def test_failure_reason_is_formatted_only_when_the_warning_is_emitted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With the logger above WARNING the reason, a server payload, is not
+    turned into text; the failure is still recorded."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    reason = _CountingRepr()
+    with caplog.at_level(logging.CRITICAL, logger="aiotruenas.domain.state"):
+        state._note_fallback_outcome("k", failed=True, reason=reason)
+
+    assert reason.count == 0
+    assert state._fallback_failing["k"] is True
+
+    with caplog.at_level(logging.WARNING, logger="aiotruenas.domain.state"):
+        state._note_fallback_outcome("k2", failed=True, reason=reason)
+
+    assert reason.count >= 1
+    assert _state_log_messages(caplog, logging.WARNING, "Fallback path 'k2'") == [
+        "Fallback path 'k2' failed: 'counted'"
+    ]
+
+
+async def test_smb_refusal_log_survives_an_error_message_without_a_repr(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The error's message is whatever the server sent (``_errors`` does not
+    coerce it), so ``%r`` on the error could lose the INFO line."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    err = TrueNASCallError(_nested_beyond_the_recursion_limit(), errname="EACCES")  # type: ignore[arg-type]
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        assert state._latch_smb_denied(err) is True
+
+    messages = _state_log_messages(caplog, logging.INFO, "was refused")
+    assert len(messages) == 1
+    assert "(<unrepresentable TrueNASCallError: RecursionError>)" in messages[0]
+
+
+async def test_directoryservices_unsupported_log_survives_an_errname_without_a_repr(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``code`` and ``errname`` are taken from the server's error object as
+    they are, so one of them can be a list nested past the recursion limit
+    while the other matches the check that led here."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    err = TrueNASCallError(
+        "no such method",
+        code=-32601,
+        errname=_nested_beyond_the_recursion_limit(),  # type: ignore[arg-type]
+    )
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state._note_directoryservices_unsupported(err)
+
+    messages = _state_log_messages(caplog, logging.DEBUG, "is not available")
+    assert len(messages) == 1
+    assert (
+        "(code=-32601, errname=<unrepresentable list: RecursionError>)" in messages[0]
+    )
+
+
+async def test_invalid_temperature_log_survives_a_value_without_a_repr(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``disk.temperatures`` value is remote text and not a dict key, so a
+    list nested past the recursion limit must not lose the DEBUG line."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._ds["disk"] = {"u1": {"name": "sda"}}
+
+    async def call(method: str, params: Any = None, **_: Any) -> Any:
+        return {"sda": _nested_beyond_the_recursion_limit()}
+
+    monkeypatch.setattr(client, "call", call)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        await state._fallback_disk_temperatures(["u1"])
+
+    messages = _state_log_messages(caplog, logging.DEBUG, "Invalid temperature")
+    assert len(messages) == 1
+    assert (
+        "value <unrepresentable list: RecursionError> for disk uid='u1'"
+        in (messages[0])
+    )
+
+
+@pytest.mark.parametrize(
+    ("figures", "needle"),
+    [
+        ({"size": 1000, "allocated": 2000, "free": 500}, "Implausible capacity"),
+        ({"size": 1000, "allocated": 100, "free": 650}, "Inconsistent capacity"),
+    ],
+    ids=["implausible", "inconsistent"],
+)
+async def test_pool_capacity_debug_lines_escape_the_pool_id(
+    figures: dict[str, int], needle: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The pool id comes from the server: its DEBUG capacity lines show it
+    escaped."""
+    pool = {
+        **_POOL_TANK,
+        "guid": "111\nFORGED entry",
+        "path": "/mnt/other",
+        "name": "other",
+        **figures,
+    }
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "pool.dataset.query": [_ROOT_DATASET],
+            "pool.query": [pool],
+            "boot.get_state": {},
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_pool()
+
+    messages = _state_log_messages(caplog, logging.DEBUG, needle)
+    assert len(messages) == 1
+    _assert_single_escaped_line(messages[0])
+
+
+_DISK_NAME = "sda\nFORGED name"
+_DISK_UID_A = "{serial}A\nFORGED A"
+_DISK_UID_B = "{serial}B\nFORGED B"
+
+
+@pytest.mark.parametrize(
+    ("temperatures", "expected"),
+    [
+        (
+            {"elsewhere": 30.0},
+            {
+                # One line holding the key and both ids, in any order.
+                "Disk mapping collision": [
+                    (repr(_DISK_NAME), repr(_DISK_UID_A), repr(_DISK_UID_B))
+                ],
+                "No matching temperature entry": [
+                    (f"uid={_DISK_UID_A!r}",),
+                    (f"uid={_DISK_UID_B!r}",),
+                ],
+            },
+        ),
+        (
+            {_DISK_NAME: "hot"},
+            {
+                "Invalid temperature value": [
+                    ("'hot'", f"uid={_DISK_UID_A!r}"),
+                    ("'hot'", f"uid={_DISK_UID_B!r}"),
+                ]
+            },
+        ),
+    ],
+    ids=["no-entry", "invalid-value"],
+)
+async def test_disk_debug_lines_escape_server_derived_ids(
+    temperatures: dict[str, Any],
+    expected: dict[str, list[tuple[str, ...]]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two disks sharing a name collide in the name map, so ``disk.temperatures``
+    decides their temperature: with no entry for them, or a non-numeric one,
+    the DEBUG lines show the disk ids (and the colliding key) as one-line reprs.
+    The key and each id carry their own marker, so a line that drops one of
+    them fails even though another value in it still holds a newline."""
+    disks = [
+        {
+            **_DISK_SDA,
+            "name": _DISK_NAME,
+            "devname": _DISK_NAME,
+            "serial": serial,
+            "identifier": uid,
+        }
+        for serial, uid in (("A", _DISK_UID_A), ("B", _DISK_UID_B))
+    ]
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "disk.query": disks,
+            "reporting.netdata_graphs": [
+                {
+                    "name": "disktemp",
+                    "title": "Disk Temperature",
+                    "vertical_label": "Celsius",
+                }
+            ],
+            "reporting.netdata_graph": [
+                {"identifier": "x", "aggregations": {"mean": {_DISK_NAME: 35.0}}}
+            ],
+            "disk.temperatures": temperatures,
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_disk()
+
+    for needle, fragments in expected.items():
+        messages = _state_log_messages(caplog, logging.DEBUG, needle)
+        assert messages, needle
+        for message in messages:
+            _assert_single_escaped_line(message)
+        for fragment_group in fragments:
+            assert any(
+                all(fragment in message for fragment in fragment_group)
+                for message in messages
+            ), (fragment_group, messages)
+
+
+# --- graph names go into log lines as arguments, not into the template ----
+
+_PERCENT_GRAPH = "up%dcharge"
+_NETDATA_ERROR = {
+    "error": {
+        "code": -32603,
+        "message": "Internal error",
+        "data": {"error": 1, "errname": "EFAULT", "reason": None},
+    }
+}
+_NETDATA_READING = [{"identifier": "x", "aggregations": {"mean": {"v": 1.0}}}]
+
+
+def _graph_messages(
+    caplog: pytest.LogCaptureFixture, level: int, needle: str
+) -> list[str]:
+    """Messages of the state logger; ``getMessage()`` raises on a template
+    that does not format."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "aiotruenas.domain.state"
+        and r.levelno == level
+        and needle in r.getMessage()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("response", "level", "expected"),
+    [
+        (_NETDATA_ERROR, logging.WARNING, "Failed to query 'up%dcharge' UPS"),
+        ("garbage", logging.WARNING, "Malformed 'up%dcharge' UPS netdata graph"),
+        (_NETDATA_READING, logging.DEBUG, "'up%dcharge' UPS netdata graph query rec"),
+    ],
+    ids=["failed", "malformed", "recovered"],
+)
+async def test_ups_graph_log_lines_survive_a_percent_in_the_graph_name(
+    response: Any, level: int, expected: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``%`` in the graph name must reach the log as text, not break the
+    template's deferred formatting."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"reporting.netdata_graph": response}
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            # The recovery line only logs after an earlier failure.
+            state._fallback_failing[
+                f"{state_module._UPS_GRAPH_KEY_PREFIX}{_PERCENT_GRAPH}"
+            ] = level == logging.DEBUG
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state._query_ups_graphs([_PERCENT_GRAPH], {})
+
+    assert len(_graph_messages(caplog, level, expected)) == 1
+
+
+async def test_systemstat_graph_log_lines_survive_a_percent_in_the_graph_name(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The three per-graph lines of the systemstats refresh (failed,
+    recovered, no usable reading) each name the graph, ``%`` included."""
+    name = "sys%dstat"
+    usable = [True]
+    monkeypatch.setattr(state_module, "_SYSTEMSTATS_GRAPHS", (name,))
+    monkeypatch.setattr(
+        state_module, "_SYSTEMSTAT_HANDLERS", {name: lambda _raw, _info: usable[0]}
+    )
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"reporting.netdata_graph": _NETDATA_ERROR}
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state._refresh_systemstat_graphs({}, {}, is_virtual=False)
+                server.responses["reporting.netdata_graph"] = _NETDATA_READING
+                await state._refresh_systemstat_graphs({}, {}, is_virtual=False)
+                usable[0] = False
+                await state._refresh_systemstat_graphs({}, {}, is_virtual=False)
+
+    assert (
+        len(_graph_messages(caplog, logging.WARNING, "Failed to update 'sys%dstat'"))
+        == 1
+    )
+    assert (
+        len(
+            _graph_messages(
+                caplog, logging.DEBUG, "'sys%dstat' systemstat graph recovered"
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            _graph_messages(
+                caplog,
+                logging.WARNING,
+                "'sys%dstat' systemstat graph returned no usable reading",
+            )
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("usable", [False, True], ids=["malformed", "recovered"])
+async def test_primary_query_log_lines_survive_a_percent_in_the_method_name(
+    usable: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    method = "pool%d.query"
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._fallback_failing["k"] = usable
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state._note_primary_query_outcome("k", [{"id": 1}] if usable else "x", method)
+
+    level = logging.DEBUG if usable else logging.WARNING
+    needle = f"{method!r} recovered" if usable else f"Malformed {method!r} response"
+    assert len(_graph_messages(caplog, level, needle)) == 1
+
+
+async def test_ups_graph_without_a_reading_logs_one_escaped_line_and_survives(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The graph payload is server data: a newline in it stays on one log
+    line, and a payload nested past the recursion limit keeps its record."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    forged = [{"name": "upscharge", "identifier": "x\nFORGED entry"}]
+    nested = [
+        {
+            "name": "upscharge",
+            "identifier": "x",
+            "more": _nested_beyond_the_recursion_limit(),
+        }
+    ]
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        assert state._apply_ups_graph_result("upscharge", forged) is None
+        assert state._apply_ups_graph_result("upscharge", nested) is None
+
+    first, second = _state_log_messages(caplog, logging.DEBUG, "no usable reading")
+    _assert_single_escaped_line(first)
+    assert "<unrepresentable list: RecursionError>" in second
+
+
+async def test_disk_temp_graph_without_a_reading_logs_one_escaped_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "disk.query": [_DISK_SDA],
+            "reporting.netdata_graphs": [{"name": "disktemp"}],
+            "reporting.netdata_graph": [{"identifier": "sda\nFORGED entry"}],
+            "disk.temperatures": {"sda": 42.5},
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_disk()
+
+    (message,) = _state_log_messages(caplog, logging.DEBUG, "no usable reading")
+    _assert_single_escaped_line(message)
+
+
+async def test_disk_temp_graph_without_a_reading_survives_a_payload_without_a_repr(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A graph payload nested past the recursion limit cannot be sent as
+    JSON, so the client's answers are replaced; the record must survive."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            state = TrueNASState(client)
+    state._disk_temp_graph = "disktemp"
+    graph = [{"identifier": "sda", "more": _nested_beyond_the_recursion_limit()}]
+
+    async def call(method: str, params: list | None = None, **kwargs: Any) -> Any:
+        return graph
+
+    monkeypatch.setattr(client, "call", call)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        assert await state._disk_temps_from_netdata() is None
+
+    (message,) = _state_log_messages(caplog, logging.DEBUG, "no usable reading")
+    assert "<unrepresentable list: RecursionError>" in message

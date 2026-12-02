@@ -10,6 +10,7 @@ through its success and failure paths without a real TrueNAS instance.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import ssl
 from collections import defaultdict
@@ -324,6 +325,10 @@ class FakeTrueNASServer:
 
         entry = self.responses[method]
         value = entry(params) if callable(entry) else entry
+        # An ``async def`` handler lets a test hold a reply back until it
+        # has acted (the server answers one request at a time).
+        if inspect.isawaitable(value):
+            value = await value
 
         if isinstance(value, RawEnvelope):
             await ws.send(_envelope(rpc_id, **value.fields))

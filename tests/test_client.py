@@ -8,14 +8,18 @@ import json
 import logging
 import socket
 import ssl
+import sys
 from collections.abc import Callable
+from typing import cast
 
 import pytest
 import trustme
 from fake_server import NO_RESULT, FakeTrueNASServer, RawEnvelope
 from websockets.asyncio.client import ClientConnection
-from websockets.frames import Frame, Opcode
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close, Frame, Opcode
 from websockets.protocol import State
+from websockets.uri import parse_uri
 
 from aiotruenas import (
     TrueNASAuthenticationError,
@@ -29,13 +33,16 @@ from aiotruenas import (
     TrueNASHandshakeTimeoutError,
     TrueNASMalformedResponseError,
 )
+from aiotruenas._logtext import LazyRepr
 from aiotruenas.client import (
     _FRAME_PADDING_CAP,
     _LOGIN_FRAME_HEAD,
     _LOGIN_FRAME_PLACEHOLDER,
+    _check_login_ex_result,
     _HideLoginFrames,
     _is_unaddressed_error,
     _secret_frame,
+    _url_host,
     _websockets_logger,
 )
 
@@ -2779,3 +2786,433 @@ async def test_private_methods_option_without_result_is_not_fatal(caplog) -> Non
     ]
     assert [r.levelno for r in failures] == [logging.WARNING, logging.DEBUG]
     assert all("has no result" in r.message for r in failures)
+
+
+# --- remote text in the client's log lines -------------------------------
+
+_FORGED = "boom\nFORGED entry"
+_FORGED_ERROR = {"error": {"code": -32001, "message": _FORGED}}
+
+
+def _assert_one_escaped_line(message: str) -> None:
+    """The remote text is still readable, but as one line: its newline is
+    escaped, so it cannot start a forged log entry."""
+    assert "\n" not in message
+    assert "\\n" in message
+    assert "FORGED" in message
+
+
+async def test_auth_me_error_message_is_logged_as_one_escaped_line(caplog) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"auth.me": _FORGED_ERROR}
+    ) as server:
+        client = make_client(server)
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.connect()
+            await client.close()
+    records = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert len(records) == 1
+    _assert_one_escaped_line(records[0].getMessage())
+
+
+async def test_private_methods_failure_message_is_logged_as_one_escaped_line(
+    caplog,
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"core.set_options": _FORGED_ERROR}
+    ) as server:
+        client = make_client(server)
+        client._private_methods = True  # as enable_private_methods() leaves it
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.connect()
+            await client.close()
+    failures = [
+        r for r in caplog.records if "could not enable private methods" in r.message
+    ]
+    assert [r.levelno for r in failures] == [logging.WARNING]
+    _assert_one_escaped_line(failures[0].getMessage())
+
+
+class _ClosedWebSocket:
+    """Stands in for a connection whose ``recv()`` reports a server close."""
+
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+
+    async def recv(self) -> str:
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            ConnectionClosedError(Close(1011, _FORGED), None), id="close-frame-reason"
+        ),
+        pytest.param(OSError(_FORGED), id="os-error-text"),
+    ],
+)
+async def test_close_reason_is_logged_as_one_escaped_line(
+    error: BaseException, caplog
+) -> None:
+    ws = cast(ClientConnection, _ClosedWebSocket(error))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        message, cause = await TrueNASClient._receive_message(ws)
+    assert message is None
+    assert cause is error
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    _assert_one_escaped_line(records[0].getMessage())
+
+
+async def test_close_without_a_reason_still_says_so(caplog) -> None:
+    ws = cast(ClientConnection, _ClosedWebSocket(OSError()))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await TrueNASClient._receive_message(ws)
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert "no reason provided" in records[0].getMessage()
+
+
+def _nested_beyond_the_recursion_limit() -> list:
+    value: list = []
+    for _ in range(sys.getrecursionlimit() * 100):
+        value = [value]
+    return value
+
+
+_NESTED_ERROR_CASES = [
+    pytest.param("dict", "<unrepresentable list: RecursionError>", id="dict-message"),
+    pytest.param("reason", "<unrepresentable list: RecursionError>", id="reason"),
+    pytest.param("list", "<unrepresentable list: RecursionError>", id="list"),
+]
+
+
+def _nested_error_reply(kind: str) -> dict:
+    """A reply whose ``error`` has no repr: a dict with a nested message or
+    reason, or a nested list as the error itself (the non-dict shape)."""
+    nested = _nested_beyond_the_recursion_limit()
+    error: object = nested
+    if kind == "dict":
+        error = {"code": -32001, "message": nested}
+    elif kind == "reason":
+        error = {"code": -32001, "message": "m", "data": {"reason": nested}}
+    return {"error": error}
+
+
+@pytest.mark.parametrize(("kind", "placeholder"), _NESTED_ERROR_CASES)
+async def test_auth_me_error_without_a_repr_keeps_the_login_and_the_record(
+    kind: str, placeholder: str, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """The error is server data of any shape: one nested past the recursion
+    limit has no repr (nor a ``str()``, which building an exception from a
+    non-dict error would need), and must neither fail the login nor cost the
+    DEBUG record that explains the missing owner."""
+    client = TrueNASClient("nas.invalid", API_KEY)
+    reply = _nested_error_reply(kind)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return reply
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        owner = await client._fetch_key_owner(cast(ClientConnection, object()))
+    assert owner is None
+    (record,) = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert placeholder in record.getMessage()
+
+
+@pytest.mark.parametrize(("kind", "placeholder"), _NESTED_ERROR_CASES)
+async def test_private_methods_error_without_a_repr_keeps_the_record(
+    kind: str, placeholder: str, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+    reply = _nested_error_reply(kind)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return reply
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._send_private_methods_option(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert placeholder in record.getMessage()
+
+
+class _ErrorWithoutRepr(TrueNASCallError):
+    def __repr__(self) -> str:
+        raise ValueError("no repr")
+
+
+def test_private_methods_failure_without_a_repr_keeps_the_record(caplog) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        client._log_private_methods_failure(LazyRepr(_ErrorWithoutRepr(_FORGED)))
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert "<unrepresentable _ErrorWithoutRepr: ValueError>" in record.getMessage()
+
+
+_EXTRA_ERROR = {
+    "error": {
+        "code": -32001,
+        "message": "outer message",
+        "data": {
+            "reason": "the reason",
+            "trace": {"frames": [{"locals": {"secret": "TRACE-DETAIL"}}]},
+        },
+    }
+}
+
+
+async def test_auth_me_error_logs_the_reason_not_the_extra_fields(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """Fields beyond ``reason``/``message`` (``data.trace`` carries the
+    server's frames) stay out of the local log."""
+    client = TrueNASClient("nas.invalid", API_KEY)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return _EXTRA_ERROR
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._fetch_key_owner(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert "'the reason'" in record.getMessage()
+    assert "TRACE-DETAIL" not in record.getMessage()
+
+
+async def test_private_methods_error_logs_the_reason_not_the_extra_fields(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return _EXTRA_ERROR
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._send_private_methods_option(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert "'the reason'" in record.getMessage()
+    assert "TRACE-DETAIL" not in record.getMessage()
+
+
+_LONG_ERROR = {"error": {"code": -32001, "message": "M" * 5000}}
+
+
+async def test_auth_me_error_reason_is_cut_in_the_log(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return _LONG_ERROR
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._fetch_key_owner(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "owner via auth.me" in r.getMessage()]
+    assert "M" * 100 in record.getMessage()
+    assert "M" * 501 not in record.getMessage()
+
+
+async def test_private_methods_option_reason_is_cut_in_the_log(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    client = TrueNASClient("nas.invalid", API_KEY)
+
+    async def request(*args: object, **kwargs: object) -> dict:
+        return _LONG_ERROR
+
+    monkeypatch.setattr(client, "_request_before_reader", request)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await client._send_private_methods_option(cast(ClientConnection, object()))
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert "M" * 100 in record.getMessage()
+    assert "M" * 501 not in record.getMessage()
+
+
+async def test_enable_private_methods_rejection_is_cut_in_the_log(caplog) -> None:
+    """The call path (``enable_private_methods()`` on a live connection) logs
+    the exception built from the reply, also cut to the log limit."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"core.set_options": _LONG_ERROR}
+    ) as server:
+        client = make_client(server)
+        await client.connect()
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.enable_private_methods()
+        await client.close()
+    (record,) = [r for r in caplog.records if "private methods" in r.getMessage()]
+    assert "M" * 100 in record.getMessage()
+    assert "M" * 501 not in record.getMessage()
+
+
+async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:
+    """A close without a frame has no reason, but its code has a name (1006):
+    that is logged, not "no reason provided"."""
+    error = ConnectionClosedError(None, None)
+    ws = cast(ClientConnection, _ClosedWebSocket(error))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        await TrueNASClient._receive_message(ws)
+    (record,) = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage().endswith(": 'ABNORMAL_CLOSURE'")
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        pytest.param("https://nas.local", id="scheme"),
+        pytest.param("nas.local/api", id="path"),
+        pytest.param("nas.local\nWARNING forged", id="newline"),
+        pytest.param("nas.local\r\n", id="carriage-return"),
+        pytest.param("nas\tlocal", id="tab"),
+        pytest.param("nas.local\x00", id="nul"),
+        pytest.param("nas.local\x1b[2K", id="escape"),
+        pytest.param("nas\u2028local", id="line-separator"),
+        pytest.param("nas.local\x7f", id="delete"),
+        pytest.param("nas.local\x85", id="next-line"),
+        pytest.param("nas.local\u202e", id="bidi-override"),
+        pytest.param("nas.local\u200b", id="zero-width-space"),
+        pytest.param("::1\n", id="ipv6-newline"),
+        pytest.param("::1\t", id="ipv6-tab"),
+        pytest.param("fe80::1%eth0\nWARNING forged", id="ipv6-zone-newline"),
+        pytest.param("fe80::1%a]b", id="ipv6-zone-closing-bracket"),
+        pytest.param("fe80::1%a#b", id="ipv6-zone-fragment"),
+        pytest.param("fe80::1%a?b", id="ipv6-zone-query"),
+        pytest.param("fe80::1%a@b", id="ipv6-zone-userinfo"),
+        pytest.param("fe80::1%a b", id="ipv6-zone-space"),
+        pytest.param("fe80::1%éth0", id="ipv6-zone-non-ascii"),
+        pytest.param("fe80::1%a:b", id="ipv6-zone-colon"),
+        pytest.param("fe80::1%a[b", id="ipv6-zone-opening-bracket"),
+        pytest.param("fe80::1%", id="ipv6-zone-empty"),
+        pytest.param("fe80::1%a%b", id="ipv6-zone-second-percent"),
+        pytest.param("[fe80::1%]", id="bracketed-ipv6-zone-empty"),
+        pytest.param("[fe80::1%a#b]", id="bracketed-ipv6-zone-fragment"),
+        pytest.param("[fe80::1%a]b]", id="bracketed-ipv6-zone-closing-bracket"),
+    ],
+)
+def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
+    """A control character in the host would start a forged log entry; a zone id
+    that cannot sit inside the brackets of a URL would fail only in ``connect()``."""
+    with pytest.raises(ValueError, match="Invalid host value"):
+        TrueNASClient(host, API_KEY)
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "nas.local",
+        "nas.local.",
+        "192.168.1.1",
+        "[::1]",
+        "[fe80::1%eth0]",
+        "[fe80::1%a+b]",
+        "nas-1.example",
+        "b\u00fccher.example",
+    ],
+)
+def test_client_accepts_a_bare_hostname(host: str) -> None:
+    client = TrueNASClient(host, API_KEY)
+    assert client._host == host
+    # The accepted host must also make a URL websockets can parse (it raises
+    # InvalidURI otherwise, as it does for an unbracketed IPv6 literal "::1").
+    assert parse_uri(client._url).port == 443
+
+
+@pytest.mark.parametrize(
+    ("host", "bracketed"),
+    [
+        ("::1", "[::1]"),
+        ("fe80::1%eth0", "[fe80::1%eth0]"),
+        ("fe80::1%eth0.100", "[fe80::1%eth0.100]"),
+        ("fe80::1%br-lan", "[fe80::1%br-lan]"),
+        ("fe80::1%12", "[fe80::1%12]"),
+        ("fe80::1%a_b", "[fe80::1%a_b]"),
+        ("fe80::1%a~b", "[fe80::1%a~b]"),
+        ("fe80::1%a+b", "[fe80::1%a+b]"),
+        ("fe80::1%a,b", "[fe80::1%a,b]"),
+        ("fe80::1%a^b", "[fe80::1%a^b]"),
+        ("fe80::1%!", "[fe80::1%!]"),
+        ("fe80::1%~", "[fe80::1%~]"),
+        ("2001:db8::10", "[2001:db8::10]"),
+        ("::ffff:192.0.2.1", "[::ffff:192.0.2.1]"),
+    ],
+)
+@pytest.mark.parametrize("port", [None, 8443])
+@pytest.mark.parametrize(("use_tls", "scheme"), [(True, "wss"), (False, "ws")])
+def test_client_brackets_an_ipv6_literal_in_the_url(
+    host: str, bracketed: str, port: int | None, use_tls: bool, scheme: str
+) -> None:
+    client = TrueNASClient(host, API_KEY, port=port, use_tls=use_tls)
+    suffix = "" if port is None else f":{port}"
+    assert client._url == f"{scheme}://{bracketed}{suffix}/api/current"
+    assert client._host == host  # log lines show the host as given
+    # websockets must take the URL, with the port it was given.
+    default_port = 443 if use_tls else 80
+    assert parse_uri(client._url).port == (default_port if port is None else port)
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["[::1]", "[fe80::1%eth0]", "[fe80::1%a+b]", "nas:8443", "nas.local", "192.0.2.1"],
+)
+def test_client_leaves_a_bracketed_host_and_a_name_alone(host: str) -> None:
+    client = TrueNASClient(host, API_KEY)
+    assert client._url == f"wss://{host}/api/current"
+
+
+@pytest.mark.parametrize("host", ["fe80::1%a/b", "fe80::1%ab", "[fe80::1%a/b]"])
+def test_url_host_rejects_a_zone_id_the_constructor_never_passes_on(host: str) -> None:
+    """``__init__`` turns away ``/`` and DEL first, so only a direct call pins
+    that the zone-id rule itself rejects them."""
+    with pytest.raises(ValueError, match="Invalid host value"):
+        _url_host(host)
+
+
+def test_login_redirect_without_a_repr_still_raises_the_connection_error() -> None:
+    """The redirect's ``urls`` is server text: a nested value must not turn the
+    intended error into a RecursionError."""
+    result = {
+        "response_type": "REDIRECT",
+        "urls": _nested_beyond_the_recursion_limit(),
+    }
+    with pytest.raises(TrueNASConnectionError, match="another controller") as excinfo:
+        _check_login_ex_result(result)
+    assert "<unrepresentable list: RecursionError>" in str(excinfo.value)
+
+
+async def test_job_id_without_a_repr_still_raises_the_malformed_error() -> None:
+    client = TrueNASClient("nas.local", API_KEY)
+    job_id = _nested_beyond_the_recursion_limit()
+    with pytest.raises(TrueNASMalformedResponseError, match="integer job id") as e:
+        await client._wait_for_job(job_id)
+    assert "<unrepresentable list: RecursionError>" in str(e.value)
+
+
+async def test_subscription_id_without_a_repr_still_raises_the_malformed_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            await client.connect()
+
+            async def fake_call(method, params, **kwargs):
+                return _nested_beyond_the_recursion_limit(), client._ws
+
+            monkeypatch.setattr(client, "_call_on_connection", fake_call)
+            with pytest.raises(
+                TrueNASMalformedResponseError, match="non-string subscription id"
+            ) as excinfo:
+                await client.subscribe("app.stats")
+            assert "<unrepresentable list: RecursionError>" in str(excinfo.value)
+
+
+async def test_job_id_message_quotes_a_normal_value() -> None:
+    client = TrueNASClient("nas.local", API_KEY)
+    with pytest.raises(TrueNASMalformedResponseError) as excinfo:
+        await client._wait_for_job("7")
+    assert str(excinfo.value) == "job=True expected an integer job id, got '7'"

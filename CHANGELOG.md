@@ -12,6 +12,17 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   mechanism `API_KEY_PLAIN`, which TrueNAS keeps supporting beyond v27. Its `response_type` is
   checked: `AUTH_ERR`, `EXPIRED` and `OTP_REQUIRED` raise `TrueNASAuthenticationError`, `REDIRECT`
   raises `TrueNASConnectionError`, anything else unexpected raises `TrueNASMalformedResponseError`.
+- `TrueNASState.set_version((major, minor))` sets the cached TrueNAS version that
+  `get_container()` uses to choose between `container.query` (26.0+) and `virt.instance.query`
+  (kayl-codes/homeassistant-truenas#222). A caller that learns of a TrueNAS upgrade without calling
+  `get_systeminfo()` can pass the new version instead of restarting; `set_version(None)` clears the
+  cache so the next `get_container()` detects it again. It raises `ValueError`, and leaves the
+  cache as it was, for anything but a `(major, minor)` tuple of non-negative `int` other than
+  `(0, 0)`. A valid version also resolves a pending version-detection warning. The `system.info`
+  answer of a lazy version detection that was already waiting never overwrites a version set
+  meanwhile, and an error of that call (logged at DEBUG) does not fail `get_container()` then.
+  `get_systeminfo()` keeps it too: a version set while its `system.info` call waited is not
+  overwritten by that older answer (the rest of the answer is applied as usual).
 
 ### Changed
 
@@ -26,6 +37,65 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ### Fixed
 
+- `TrueNASClient` now accepts an IPv6 literal without brackets (`"::1"`, `"fe80::1%eth0"`). It used to
+  put the host into the URL as it was, so `connect()` failed with `InvalidURI`, and with a `port` the
+  address and the port ran together (`::1:8443`). The client now brackets an IPv6 literal in the URL;
+  a host that already has brackets, a hostname and an IPv4 address are unchanged, and `host` in log
+  lines stays as the caller gave it. A zone id may be any printable ASCII text except spaces and
+  `[]#?@/:%` (`eth0`, `br-lan`, `eth0.100`, `a+b`); an empty one, or one with such a character or a
+  non-ASCII one, raises `ValueError` in the constructor instead of failing later in `connect()`.
+- `TrueNASState` no longer writes server-supplied free text raw into its log, so a newline or
+  control character in it can no longer start a forged log entry. These now show it as a
+  `repr`: the reason in the WARNING that announces a failing endpoint (`Failed to update ...`,
+  `Malformed ... response`: a server error message or payload), the INFO line for a refused
+  `smb.status`, the alert `uuid` in the unrecognized-alert-level lines, the pool id in the pool
+  capacity DEBUG lines, and the disk name and id in the disk-mapping and disk-temperature DEBUG
+  lines (including the line for a non-numeric `disk.temperatures` value). Log text changes only
+  in form: an error now reads `TrueNASCallError('...')` and a string is quoted. A reason that
+  cannot be turned into text (a payload nested deeper than the recursion limit) shows as
+  `<unrepresentable list: RecursionError>` instead of aborting the refresh that reports it. The
+  same placeholder replaces a server value that cannot be turned into text in the alert-level
+  lines (the alert `uuid`), the invalid-temperature line, the refused-`smb.status` line and the
+  missing-`directoryservices.config` line, so none of them loses its log record. Those values
+  are turned into text only when logging emits the record, so a disabled log level costs nothing.
+- The same hardening for the rest of the library's log lines that carry server text. `TrueNASClient`
+  now logs the `auth.me` error, the rejected `core.set_options` call and the websocket close
+  reason as a `repr`, and `TrueNASSystem` does the same for a failed netdata graph (the "also
+  failed", "failed" and "not available on server" DEBUG lines) and for the entries the
+  `interface.query` warning lists. `TrueNASState`'s two "no usable reading" DEBUG lines (the UPS
+  and the disk-temperature netdata graph) now log the payload the same way. The certificate-date
+  DEBUG line of the domain normalizer quotes the date. Log text changes only in form: an error reads `TrueNASCallError('...')` and a
+  string is quoted (the `auth.me` and `core.set_options` lines show the error's `reason`, else
+  its `message`, cut to 500 characters, taken straight from the server's error object: its
+  other fields, such as a `trace`, stay out of the log, and a malformed error cannot abort the
+  login while an exception is being built from it). A value
+  that cannot be turned into text shows as `<unrepresentable list: RecursionError>` and keeps its
+  log record, and a DEBUG line that is not emitted costs no traversal of the value. This is hardening, not a reproduced bug. Exception
+  texts (`TrueNASMalformedResponseError` messages) are not log arguments; the next two entries
+  cover them.
+- `TrueNASClient` now raises `ValueError` for a `host` that contains a control character (a
+  newline, a tab, an escape, a line separator, ...), as it already does for a host with a scheme
+  or a path. The host is written into several log lines, so a newline in it started a forged log
+  entry. Ordinary hostnames and IP addresses are not affected; an IPv6 literal still goes in
+  brackets (`[::1]`), as before. This is hardening for a value the caller supplies, not a reproduced
+  bug.
+- Exception messages that quote a server value no longer build the quote with a bare `repr()`.
+  A value nested past the recursion limit made `repr()` raise `RecursionError` before the
+  intended exception existed, so the caller got a `RecursionError` instead of a
+  `TrueNASMalformedResponseError`. The messages of `get_system_id()`, `get_system_info()`,
+  `get_network_interfaces()`, the netdata graph checks, the `job=True` job id, the `core.subscribe`
+  subscription id and the `REDIRECT` login now show `<unrepresentable list: RecursionError>` in
+  that case, and read as before otherwise. A JSON-RPC `error` that is not an object (a list, a
+  number, ...), and an `error` object whose `message` or `data.reason` is not a string (this
+  includes a failed job's `error`), reach `TrueNASCallError` the same way instead of as the raw
+  value; a string keeps its text. This is hardening, not a reproduced bug: on Python 3.14.7 `json.loads` stops
+  parsing a reply nested about 16,900 levels deep, before `repr()` fails at about 20,600.
+- `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
+  graph name as a logging argument instead of building it into the message template. A `%` in
+  a name would have made the deferred formatting fail, so the record was dropped (with a
+  logging-error traceback on stderr). Today the names are fixed constants without a `%`, so this
+  is hardening and no log text changes. The same goes for the RPC method name in the "Malformed
+  ... response" line of the list endpoints.
 - The API key no longer appears in websockets' DEBUG frame log. That log shows the first 48 and
   the last 24 characters of each text frame (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), which
   exposed the last characters of the key on the `auth.login_with_api_key` frame. The client's

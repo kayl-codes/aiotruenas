@@ -25,6 +25,7 @@ from logging import getLogger
 from typing import Any, TypedDict, cast
 
 from .._errors import is_method_not_found
+from .._logtext import LazyRepr, log_repr
 from ..client import TrueNASClient
 from ..exceptions import TrueNASCallError, TrueNASError
 from ._helpers import (
@@ -41,6 +42,7 @@ from ._helpers import (
     _netdata_interface_throughput,
     _netdata_max_mean,
     _netdata_named_means,
+    _normalize_version_tuple,
     _parse_version_tuple,
     _stable_uptime_epoch,
     _to_int,
@@ -514,13 +516,18 @@ def _alert_level(alert: dict[str, Any]) -> str:
         full_repr = f"<deeply nested {type(level).__name__}>"
     level_repr = full_repr[:_ALERT_LEVEL_REPR_MAX]
     key = hashlib.sha256(full_repr.encode("utf-8", "surrogatepass")).digest()
+    # The uuid is remote text and, unlike a pool or disk id, not a dict key, so
+    # it can be a list or dict nested past the recursion limit. It becomes text
+    # only when the record is emitted: a repeat (logged on every poll) costs
+    # nothing while DEBUG is off.
+    uuid = LazyRepr(alert.get("uuid"))
     if key in _WARNED_ALERT_LEVELS or (
         len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX
     ):
         _LOGGER.debug(
             "Unrecognized level %s on alert %s, treating as %s",
             level_repr,
-            alert.get("uuid"),
+            uuid,
             _ALERT_LEVEL_UNKNOWN,
         )
     else:
@@ -529,7 +536,7 @@ def _alert_level(alert: dict[str, Any]) -> str:
             "Unrecognized TrueNAS alert level %s (alert %s), treating as %s; "
             "please report this at https://github.com/kayl-codes/aiotruenas/issues",
             level_repr,
-            alert.get("uuid"),
+            uuid,
             _ALERT_LEVEL_UNKNOWN,
         )
         if len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX:
@@ -627,11 +634,18 @@ class TrueNASState:
         }
         # Cached (major, minor) TrueNAS version, used by get_container() to
         # pick the right query API; detected lazily on first use (see
-        # _detect_version()) since it cannot change without an appliance
-        # reboot, which drops the underlying connection. get_systeminfo()
-        # also populates this from its own system.info call, sparing
-        # _detect_version() a redundant one once it has run.
+        # _detect_version()). Nothing clears it on its own, not even a
+        # reconnect of the client -- this object outlives reconnects -- so a
+        # TrueNAS upgrade leaves it stale until get_systeminfo() or
+        # set_version() refreshes it. get_systeminfo() populates it from its
+        # own system.info call, sparing _detect_version() a redundant one once
+        # it has run.
         self._version: tuple[int, int] | None = None
+        # Counts the set_version() calls that supplied a version.
+        # get_systeminfo() compares it before and after its system.info call:
+        # a change means the caller set a newer version meanwhile, and the
+        # older answer must not overwrite it.
+        self._version_generation = 0
         # Cached netdata graph name reporting per-disk temperatures, used by
         # get_disk(); "" once discovery has run but found none, None until
         # discovery has run at all (see _disk_temps_from_netdata()).
@@ -1151,7 +1165,7 @@ class TrueNASState:
         ):
             if available is not None and total is not None:
                 _LOGGER.debug(
-                    "Implausible capacity for pool %s (available=%s, total=%s, "
+                    "Implausible capacity for pool %r (available=%s, total=%s, "
                     "used=%s), reporting it as unknown",
                     uid,
                     available,
@@ -1167,7 +1181,7 @@ class TrueNASState:
             # is available + used by construction): derive allocated so it
             # can't contradict available/usage instead of reporting both.
             _LOGGER.debug(
-                "Inconsistent capacity for pool %s (allocated=%s + free=%s != "
+                "Inconsistent capacity for pool %r (allocated=%s + free=%s != "
                 "size=%s), deriving allocated from size - free",
                 uid,
                 used,
@@ -1367,7 +1381,8 @@ class TrueNASState:
             self._note_fallback_outcome(
                 key,
                 failed=True,
-                warning=f"Failed to query '{graph_name}' UPS netdata graph: %s",
+                warning="Failed to query '%s' UPS netdata graph: %s",
+                args=(graph_name,),
                 reason=result,
             )
             return None
@@ -1383,20 +1398,22 @@ class TrueNASState:
                     "'%s' UPS netdata graph returned no usable reading this "
                     "poll (keeping previous value, if any): %s",
                     graph_name,
-                    result,
+                    LazyRepr(result),
                 )
                 return None
             self._note_fallback_outcome(
                 key,
                 failed=True,
-                warning=f"Malformed '{graph_name}' UPS netdata graph response: %s",
+                warning="Malformed '%s' UPS netdata graph response: %s",
+                args=(graph_name,),
                 reason=result,
             )
             return None
         self._note_fallback_outcome(
             key,
             failed=False,
-            recovered=f"'{graph_name}' UPS netdata graph query recovered",
+            recovered="'%s' UPS netdata graph query recovered",
+            args=(graph_name,),
         )
         return value
 
@@ -1591,14 +1608,71 @@ class TrueNASState:
                 vals["running"] = vals["status"] == "RUNNING"
             return self._ds["vm"]
 
+    def set_version(self, version: tuple[int, int] | None) -> None:
+        """Set or clear the cached (major, minor) TrueNAS version.
+
+        ``get_container()`` picks ``container.query`` (TrueNAS 26.0+) or
+        ``virt.instance.query`` from this cache. Only ``get_systeminfo()``
+        and the lazy detection refresh it by themselves, and a
+        ``TrueNASState`` survives reconnects of its client, so a caller that
+        learns of a TrueNAS upgrade from another source (e.g. a
+        ``system.info`` read of its own) can pass the new version here
+        instead of waiting for a restart.
+
+        ``(major, minor)`` takes the version over; the next
+        ``get_container()`` uses it without a ``system.info`` call of its
+        own, and a pending failing state of the version detection is resolved
+        (logged as recovered once), like in ``get_systeminfo()``. ``None``
+        clears the cache; the next ``get_container()`` detects the version
+        again and leaves the failing state of the detection as it is.
+
+        Raises :class:`ValueError`, leaving the cache untouched, for
+        anything else: not a 2-tuple, a part that is not an ``int`` (``bool``
+        included), a negative part, or ``(0, 0)`` -- the internal "unknown"
+        value, which would pin the legacy API for good.
+
+        Synchronous and lock-free, so it may run while a ``get_*()`` call is
+        waiting for TrueNAS. A ``system.info`` answer that arrives for the
+        lazy detection after a version was set meanwhile never overwrites it
+        (see ``_detect_version()``), and an error of that call does not
+        discard it either: it is logged at DEBUG and the version set
+        meanwhile is used. ``get_systeminfo()`` likewise keeps a version set
+        while it was waiting: the older answer's version is not written (the
+        rest of the answer is applied as usual), even if the cache is cleared
+        again before it arrives. The lazy detection differs there: if the
+        cache was cleared again, it takes its answer. A cache that is only
+        cleared while either one is waiting still takes the answer: it is a
+        fresh detection, which is all ``None`` asks for.
+        """
+        if version is None:
+            self._version = None
+            return
+        normalized = _normalize_version_tuple(version)
+        if normalized is None:
+            raise ValueError(
+                "version must be a (major, minor) tuple of non-negative "
+                f"integers other than (0, 0) or None, got {log_repr(version)}"
+            )
+        self._version = normalized
+        self._version_generation += 1
+        self._note_fallback_outcome(
+            _KEY_DETECT_VERSION, failed=False, recovered=_VERSION_DETECT_RECOVERED
+        )
+
     async def _detect_version(self) -> tuple[int, int]:
         """Return the cached (major, minor) TrueNAS version, detecting it on
         first use via ``system.info``.
 
-        The version cannot change without a full appliance reboot, which
-        drops the underlying WebSocket connection, so a single successful
-        detection is reused for the lifetime of this ``TrueNASState``. A
-        malformed (non-dict) ``system.info`` response and a valid response
+        A successful detection is reused until :meth:`set_version` (replace
+        or clear) or ``get_systeminfo()`` (replace, unless ``set_version()``
+        supplied a version while it waited) changes it. A reconnect
+        of the client does not, as this ``TrueNASState`` outlives it, so
+        after a TrueNAS upgrade the cache stays stale until one of those
+        two refreshes it. A :class:`TrueNASError` of the ``system.info`` call
+        propagates, unless :meth:`set_version` supplied a version while the
+        call waited: then it is logged at DEBUG and that version is returned.
+
+        A malformed (non-dict) ``system.info`` response and a valid response
         with a missing/unparsable ``version`` field both warn once (via
         ``_KEY_DETECT_VERSION``) and are retried on the next call, rather
         than silently defaulting ``get_container()`` to legacy behavior.
@@ -1623,7 +1697,28 @@ class TrueNASState:
         """
         if self._version is not None:
             return self._version
-        raw = await self._client.call(_SYSTEM_INFO_METHOD)
+        try:
+            raw = await self._client.call(_SYSTEM_INFO_METHOD)
+        except TrueNASError as err:
+            if self._version is None:
+                raise
+            # The call failed, but set_version() supplied a usable version
+            # while it waited, and the version is all this detection is for:
+            # any TrueNASError of system.info is irrelevant then. A broken
+            # connection still surfaces from the query that follows.
+            _LOGGER.debug(
+                "'system.info' failed during version detection, using the "
+                "version set meanwhile: %s",
+                LazyRepr(err),
+            )
+            return self._version
+        if self._version is not None:
+            # set_version() is synchronous and lock-free, so it can run while
+            # this call waits (get_systeminfo() cannot: the caller holds the
+            # lock). What it set wins over this older answer, for the cache
+            # and the return value, and a malformed answer then has nothing
+            # left to warn about.
+            return self._version
         if not isinstance(raw, dict):
             self._note_fallback_outcome(
                 _KEY_DETECT_VERSION,
@@ -1737,9 +1832,10 @@ class TrueNASState:
 
         Dispatches to ``container.query`` (LXC, TrueNAS 26.0+) or
         ``virt.instance.query`` (legacy Incus) depending on the connected
-        TrueNAS version (see ``_detect_version()``). On the legacy API, only
-        CONTAINER-type instances are surfaced -- VM-type Incus instances are
-        covered by ``get_vm()``.
+        TrueNAS version (see ``_detect_version()``), which is cached; after
+        a TrueNAS upgrade, :meth:`set_version` refreshes it. On the legacy
+        API, only CONTAINER-type instances are surfaced -- VM-type Incus
+        instances are covered by ``get_vm()``.
         """
         async with self._lock:
             if await self._detect_version() >= (26, 0):
@@ -1979,9 +2075,9 @@ class TrueNASState:
             # remote input and must not reach the log unescaped.
             _LOGGER.debug(
                 "'directoryservices.config' is not available on this TrueNAS "
-                "release (code=%r, errname=%r); reporting no directory service",
-                err.code,
-                err.errname,
+                "release (code=%s, errname=%s); reporting no directory service",
+                LazyRepr(err.code),
+                LazyRepr(err.errname),
             )
         self._ds["directoryservices"] = {}
         # Nothing was fetched this poll, so there is no stale value to report.
@@ -2143,10 +2239,11 @@ class TrueNASState:
         # Logged once at INFO below, not through _note_fallback_outcome()'s
         # warning, but the cached count stays in stale_endpoints for good.
         self._fallback_failing[_KEY_SMB_STATUS] = True
+        # Its message is whatever the server sent, a nested list included.
         _LOGGER.info(
             "'smb.status' was refused (%s); it needs an API key with the "
             "FULL_ADMIN role, so the SMB connection count is no longer queried",
-            err,
+            LazyRepr(err),
         )
         return True
 
@@ -2292,8 +2389,7 @@ class TrueNASState:
                         disk_map[key] = uid
                     elif disk_map[key] != uid:
                         _LOGGER.debug(
-                            "Disk mapping collision: key '%s' resolves to "
-                            "both %s and %s",
+                            "Disk mapping collision: key %r resolves to both %r and %r",
                             key,
                             disk_map[key],
                             uid,
@@ -2428,7 +2524,7 @@ class TrueNASState:
             _LOGGER.debug(
                 "Disk-temp netdata graph returned no usable reading this "
                 "poll (falling back to 'disk.temperatures'): %s",
-                graph_data,
+                LazyRepr(graph_data),
             )
             return None
         self._note_fallback_outcome(
@@ -2445,6 +2541,7 @@ class TrueNASState:
         failed: bool,
         warning: str = "",
         recovered: str = "",
+        args: tuple[object, ...] = (),
         reason: object = None,
     ) -> None:
         """Track a cached-fallback code path's failing/recovered state.
@@ -2470,17 +2567,31 @@ class TrueNASState:
         formatting and is silently swallowed by ``Handler.handleError()``.
         Falling back to a generic message keyed by ``key`` keeps that
         mistake visible instead of silently dropping the log line.
+
+        A value that belongs in the message (a graph name) goes in ``args``
+        and is filled into the template's leading placeholders --
+        ``warning`` gets ``args`` followed by ``reason``, ``recovered`` gets
+        ``args`` -- never into the template itself: a ``%`` in an
+        interpolated value would break the deferred formatting the same way.
+        ``args`` is for internal text (a graph or method name from this
+        module's constants); text that came from the server belongs in
+        ``reason``, which is logged as a ``repr``.
         """
         if failed:
             if not self._fallback_failing.get(key, False):
+                # ``reason`` is remote input (a server error message, a
+                # malformed payload): log its repr so a newline or control
+                # character in it cannot forge log entries. Text is made when
+                # the record is emitted, so a disabled level costs nothing.
+                reason_text = LazyRepr(reason)
                 if warning:
-                    _LOGGER.warning(warning, reason)
+                    _LOGGER.warning(warning, *args, reason_text)
                 else:
-                    _LOGGER.warning("Fallback path '%s' failed: %s", key, reason)
+                    _LOGGER.warning("Fallback path '%s' failed: %s", key, reason_text)
                 self._fallback_failing[key] = True
         elif self._fallback_failing.pop(key, False):
             if recovered:
-                _LOGGER.debug(recovered)
+                _LOGGER.debug(recovered, *args)
             else:
                 _LOGGER.debug("Fallback path '%s' recovered", key)
 
@@ -2534,12 +2645,13 @@ class TrueNASState:
             self._note_fallback_outcome(
                 key,
                 failed=True,
-                warning=f"Malformed {method!r} response: %s",
+                warning="Malformed %r response: %s",
+                args=(method,),
                 reason=raw,
             )
         else:
             self._note_fallback_outcome(
-                key, failed=False, recovered=f"{method!r} recovered"
+                key, failed=False, recovered="%r recovered", args=(method,)
             )
 
     async def _fallback_disk_temperatures(self, stale_uids: list[Hashable]) -> None:
@@ -2591,7 +2703,7 @@ class TrueNASState:
             if matched is None:
                 _LOGGER.debug(
                     "No matching temperature entry in 'disk.temperatures' "
-                    "for disk uid=%s (candidates: %s)",
+                    "for disk uid=%r (candidates: %s)",
                     uid,
                     [key for key in candidates if isinstance(key, str)],
                 )
@@ -2599,8 +2711,34 @@ class TrueNASState:
                 vals["temperature"] = matched
             else:
                 _LOGGER.debug(
-                    "Invalid temperature value %r for disk uid=%s", matched, uid
+                    "Invalid temperature value %s for disk uid=%r",
+                    LazyRepr(matched),
+                    uid,
                 )
+
+    def _apply_systeminfo_version(self, info: _SystemInfoMap, raw: Any) -> None:
+        """Cache the version of a ``system.info`` answer, or warn about its
+        absence while nothing is cached yet."""
+        version = _parse_version_tuple(info.get("version"))
+        if version != (0, 0):
+            self._version = version
+            self._note_fallback_outcome(
+                _KEY_DETECT_VERSION,
+                failed=False,
+                recovered=_VERSION_DETECT_RECOVERED,
+            )
+        elif self._version is None:
+            # Only warn while no version is cached yet -- an already-cached
+            # version (from a prior successful poll) stays valid and keeps
+            # gating get_container() correctly, so a later poll's bad
+            # 'version' field here is not actually the failure the warning
+            # text describes.
+            self._note_fallback_outcome(
+                _KEY_DETECT_VERSION,
+                failed=True,
+                warning=_VERSION_DETECT_WARNING,
+                reason=raw.get("version"),
+            )
 
     async def get_systeminfo(self) -> _SystemInfoMap:
         """Refresh and return system info (``system.info``).
@@ -2614,7 +2752,10 @@ class TrueNASState:
         skip the CPU-temperature graph -- no physical sensor to report on a
         VM) and the parsed ``(major, minor)`` version, sparing
         ``get_container()``'s own ``_detect_version()`` a redundant
-        ``system.info`` call once this has already run. A malformed
+        ``system.info`` call once this has already run. If :meth:`set_version`
+        supplied a version while the call waited, the version of the answer is
+        not cached (the rest of it is applied as usual, so ``"version"`` in the
+        returned dict is the answer's text until the next call). A malformed
         ``system.info`` response -- not a dict at all, or a structurally
         empty one (``{}``) -- warns on its failing transition regardless of
         whether a version is already cached -- not just before the first
@@ -2637,7 +2778,10 @@ class TrueNASState:
         response warns once, while no version is yet cached (via
         ``_note_fallback_outcome()``, shared with ``_detect_version()``'s own
         parse of the same field), rather than silently leaving version-gated
-        endpoints on legacy behavior.
+        endpoints on legacy behavior. That warning is skipped, like the rest of
+        the version handling, when :meth:`set_version` supplied a version while
+        the call waited, even if the cache was cleared again before the answer
+        arrived: the next detection reports an unparsable version on its own.
 
         CPU/load/memory/ARC-size stats and interface throughput are not part
         of ``system.info`` itself; ``ensure_vals`` only guarantees their keys
@@ -2650,6 +2794,7 @@ class TrueNASState:
         better-normalized ``get_update()``/``get_smb()`` endpoints.
         """
         async with self._lock:
+            version_generation = self._version_generation
             raw = await self._client.call(_SYSTEM_INFO_METHOD)
             # A structurally empty dict ({}) is rejected alongside a
             # non-dict response: unlike the five id-keyed endpoints, "system_
@@ -2677,25 +2822,15 @@ class TrueNASState:
             )
             info = self._ds["system_info"]
 
-            version = _parse_version_tuple(info.get("version"))
-            if version != (0, 0):
-                self._version = version
-                self._note_fallback_outcome(
-                    _KEY_DETECT_VERSION,
-                    failed=False,
-                    recovered=_VERSION_DETECT_RECOVERED,
-                )
-            elif self._version is None:
-                # Only warn while no version is cached yet -- an already-cached
-                # version (from a prior successful poll) stays valid and keeps
-                # gating get_container() correctly, so a later poll's bad
-                # 'version' field here is not actually the failure the warning
-                # text describes.
-                self._note_fallback_outcome(
-                    _KEY_DETECT_VERSION,
-                    failed=True,
-                    warning=_VERSION_DETECT_WARNING,
-                    reason=raw.get("version"),
+            if self._version_generation == version_generation:
+                self._apply_systeminfo_version(info, raw)
+            else:
+                # set_version() supplied a version after this call was sent, so
+                # it stays, and a 'version' field that does not parse has
+                # nothing left to warn about either.
+                _LOGGER.debug(
+                    "Ignoring the 'system.info' version: set_version() supplied "
+                    "one while the call waited"
                 )
             self._apply_virtual_detection(raw)
 
@@ -2792,7 +2927,8 @@ class TrueNASState:
                 self._note_fallback_outcome(
                     key,
                     failed=True,
-                    warning=f"Failed to update '{graph_name}' systemstat graph: %s",
+                    warning="Failed to update '%s' systemstat graph: %s",
+                    args=(graph_name,),
                     reason=result,
                 )
                 continue
@@ -2802,17 +2938,16 @@ class TrueNASState:
                 self._note_fallback_outcome(
                     key,
                     failed=False,
-                    recovered=f"'{graph_name}' systemstat graph recovered",
+                    recovered="'%s' systemstat graph recovered",
+                    args=(graph_name,),
                 )
             else:
                 stale.add(graph_name)
                 self._note_fallback_outcome(
                     key,
                     failed=True,
-                    warning=(
-                        f"'{graph_name}' systemstat graph returned no usable "
-                        "reading: %s"
-                    ),
+                    warning="'%s' systemstat graph returned no usable reading: %s",
+                    args=(graph_name,),
                     reason=result,
                 )
         return stale
