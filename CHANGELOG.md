@@ -12,6 +12,15 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   mechanism `API_KEY_PLAIN`, which TrueNAS keeps supporting beyond v27. Its `response_type` is
   checked: `AUTH_ERR`, `EXPIRED` and `OTP_REQUIRED` raise `TrueNASAuthenticationError`, `REDIRECT`
   raises `TrueNASConnectionError`, anything else unexpected raises `TrueNASMalformedResponseError`.
+- `TrueNASState.set_version((major, minor))` sets the cached TrueNAS version that
+  `get_container()` uses to choose between `container.query` (26.0+) and `virt.instance.query`
+  (kayl-codes/homeassistant-truenas#222). A caller that learns of a TrueNAS upgrade without calling
+  `get_systeminfo()` can pass the new version instead of restarting; `set_version(None)` clears the
+  cache so the next `get_container()` detects it again. It raises `ValueError`, and leaves the
+  cache as it was, for anything but a `(major, minor)` tuple of non-negative `int` other than
+  `(0, 0)`. A valid version also resolves a pending version-detection warning. The `system.info`
+  answer of a lazy version detection that was already waiting never overwrites a version set
+  meanwhile; `get_systeminfo()` still replaces it with the fresh server answer.
 
 ### Changed
 

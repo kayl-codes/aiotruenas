@@ -37,6 +37,7 @@ from ._helpers import (
     _has_disk_temp_entries,
     _has_netdata_series_entry,
     _is_finite_number,
+    _is_valid_version_tuple,
     _is_virtual_machine,
     _netdata_interface_throughput,
     _netdata_max_mean,
@@ -627,10 +628,12 @@ class TrueNASState:
         }
         # Cached (major, minor) TrueNAS version, used by get_container() to
         # pick the right query API; detected lazily on first use (see
-        # _detect_version()) since it cannot change without an appliance
-        # reboot, which drops the underlying connection. get_systeminfo()
-        # also populates this from its own system.info call, sparing
-        # _detect_version() a redundant one once it has run.
+        # _detect_version()). Nothing clears it on its own, not even a
+        # reconnect of the client -- this object outlives reconnects -- so a
+        # TrueNAS upgrade leaves it stale until get_systeminfo() or
+        # set_version() refreshes it. get_systeminfo() populates it from its
+        # own system.info call, sparing _detect_version() a redundant one once
+        # it has run.
         self._version: tuple[int, int] | None = None
         # Cached netdata graph name reporting per-disk temperatures, used by
         # get_disk(); "" once discovery has run but found none, None until
@@ -1591,14 +1594,62 @@ class TrueNASState:
                 vals["running"] = vals["status"] == "RUNNING"
             return self._ds["vm"]
 
+    def set_version(self, version: tuple[int, int] | None) -> None:
+        """Set or clear the cached (major, minor) TrueNAS version.
+
+        ``get_container()`` picks ``container.query`` (TrueNAS 26.0+) or
+        ``virt.instance.query`` from this cache. Only ``get_systeminfo()``
+        and the lazy detection refresh it by themselves, and a
+        ``TrueNASState`` survives reconnects of its client, so a caller that
+        learns of a TrueNAS upgrade from another source (e.g. a
+        ``system.info`` read of its own) can pass the new version here
+        instead of waiting for a restart.
+
+        ``(major, minor)`` takes the version over; the next
+        ``get_container()`` uses it without a ``system.info`` call of its
+        own, and a pending failing state of the version detection is resolved
+        (logged as recovered once), like in ``get_systeminfo()``. ``None``
+        clears the cache; the next ``get_container()`` detects the version
+        again and leaves the failing state of the detection as it is.
+
+        Raises :class:`ValueError`, leaving the cache untouched, for
+        anything else: not a 2-tuple, a part that is not an ``int`` (``bool``
+        included), a negative part, or ``(0, 0)`` -- the internal "unknown"
+        value, which would pin the legacy API for good.
+
+        Synchronous and lock-free, so it may run while a ``get_*()`` call is
+        waiting for TrueNAS. A ``system.info`` answer that arrives for the
+        lazy detection after a version was set meanwhile never overwrites it
+        (see ``_detect_version()``). ``get_systeminfo()`` does: its fresh
+        server answer replaces a version set while it was waiting. If the
+        cache is cleared while the detection is waiting, its answer is still
+        accepted and cached: it is a fresh detection, which is all ``None``
+        asks for.
+        """
+        if version is None:
+            self._version = None
+            return
+        if not _is_valid_version_tuple(version):
+            raise ValueError(
+                "version must be a (major, minor) tuple of non-negative "
+                f"integers other than (0, 0) or None, got {version!r}"
+            )
+        self._version = (version[0], version[1])
+        self._note_fallback_outcome(
+            _KEY_DETECT_VERSION, failed=False, recovered=_VERSION_DETECT_RECOVERED
+        )
+
     async def _detect_version(self) -> tuple[int, int]:
         """Return the cached (major, minor) TrueNAS version, detecting it on
         first use via ``system.info``.
 
-        The version cannot change without a full appliance reboot, which
-        drops the underlying WebSocket connection, so a single successful
-        detection is reused for the lifetime of this ``TrueNASState``. A
-        malformed (non-dict) ``system.info`` response and a valid response
+        A successful detection is reused until :meth:`set_version` (replace
+        or clear) or ``get_systeminfo()`` (replace) changes it. A reconnect
+        of the client does not, as this ``TrueNASState`` outlives it, so
+        after a TrueNAS upgrade the cache stays stale until one of those
+        two refreshes it.
+
+        A malformed (non-dict) ``system.info`` response and a valid response
         with a missing/unparsable ``version`` field both warn once (via
         ``_KEY_DETECT_VERSION``) and are retried on the next call, rather
         than silently defaulting ``get_container()`` to legacy behavior.
@@ -1624,6 +1675,13 @@ class TrueNASState:
         if self._version is not None:
             return self._version
         raw = await self._client.call(_SYSTEM_INFO_METHOD)
+        if self._version is not None:
+            # set_version() is synchronous and lock-free, so it can run while
+            # this call waits (get_systeminfo() cannot: the caller holds the
+            # lock). What it set wins over this older answer, for the cache
+            # and the return value, and a malformed answer then has nothing
+            # left to warn about.
+            return self._version
         if not isinstance(raw, dict):
             self._note_fallback_outcome(
                 _KEY_DETECT_VERSION,
@@ -1737,9 +1795,10 @@ class TrueNASState:
 
         Dispatches to ``container.query`` (LXC, TrueNAS 26.0+) or
         ``virt.instance.query`` (legacy Incus) depending on the connected
-        TrueNAS version (see ``_detect_version()``). On the legacy API, only
-        CONTAINER-type instances are surfaced -- VM-type Incus instances are
-        covered by ``get_vm()``.
+        TrueNAS version (see ``_detect_version()``), which is cached; after
+        a TrueNAS upgrade, :meth:`set_version` refreshes it. On the legacy
+        API, only CONTAINER-type instances are surfaced -- VM-type Incus
+        instances are covered by ``get_vm()``.
         """
         async with self._lock:
             if await self._detect_version() >= (26, 0):

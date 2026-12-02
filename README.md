@@ -116,6 +116,14 @@ Supported endpoints so far: `get_pool()`, `get_dataset()`, `get_cloudsync()`, `g
 integrations' own normalization code — see [MIGRATION_PLAN.md](MIGRATION_PLAN.md) for details and
 history.
 
+`get_container()` chooses `container.query` (TrueNAS 26.0+) or `virt.instance.query` from the
+TrueNAS version, which `TrueNASState` caches. The cache survives reconnects of the client, so after
+a TrueNAS upgrade it stays stale until `get_systeminfo()` runs again. A caller that does not call
+`get_systeminfo()` can update it with `state.set_version((26, 0))`; `state.set_version(None)` clears
+it, so the next `get_container()` detects the version again. Apart from `None`, anything but a
+`(major, minor)` tuple of non-negative `int` (`bool` excluded) other than `(0, 0)` raises
+`ValueError` and leaves the cache as it was.
+
 `get_arc()`/`get_ups()`/`get_alerts()`/`get_smb()`/`get_update()`/`get_systeminfo()` are the
 exception to the dict-keyed-by-id shape above: they have no natural object id and instead return a
 flat dict of scalar/aggregate readings (e.g. `{"battery_charge": 80.0, ...}`,

@@ -7,7 +7,7 @@ import copy
 import itertools
 import logging
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 from fake_server import FakeTrueNASServer
@@ -1649,6 +1649,246 @@ async def test_detect_version_logs_warning_and_retries_on_unparsable_version(
     assert "version" in warnings[0].getMessage().lower()
     assert "not-a-version" in warnings[0].getMessage()
     assert len(recoveries) == 1
+
+
+_VERSION_GATED_METHODS = {"system.info", "virt.instance.query", "container.query"}
+
+
+def _version_server(system_info: Any) -> FakeTrueNASServer:
+    return FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "system.info": system_info,
+            "virt.instance.query": [],
+            "container.query": [],
+        },
+    )
+
+
+def _version_gated_calls(server: FakeTrueNASServer) -> list[str]:
+    """The requests ``get_container()`` and its version detection made."""
+    return [m for m in server.requests if m in _VERSION_GATED_METHODS]
+
+
+@pytest.mark.parametrize(
+    ("version", "expected_query"),
+    [
+        ((25, 10), "virt.instance.query"),
+        ((26, 0), "container.query"),
+        ((26, 4), "container.query"),
+    ],
+)
+async def test_set_version_before_first_get_container_skips_detection(
+    version: tuple[int, int], expected_query: str
+) -> None:
+    async with _version_server({"version": "TrueNAS-25.10.0"}) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            state.set_version(version)
+            await state.get_container()
+
+    assert _version_gated_calls(server) == [expected_query]
+
+
+async def test_set_version_after_detection_switches_container_api() -> None:
+    """The upgrade case: a cache detected as 25.10 must follow a TrueNAS
+    upgrade to 26.0 once the caller reports it."""
+    async with _version_server({"version": "TrueNAS-25.10.0"}) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            await state.get_container()
+            state.set_version((26, 0))
+            await state.get_container()
+
+    assert _version_gated_calls(server) == [
+        "system.info",
+        "virt.instance.query",
+        "container.query",
+    ]
+
+
+async def test_set_version_none_makes_next_get_container_detect_again() -> None:
+    async with _version_server({"version": "TrueNAS-25.10.0"}) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            await state.get_container()
+            server.responses["system.info"] = {"version": "TrueNAS-26.1.0"}
+            state.set_version(None)
+            await state.get_container()
+
+    assert _version_gated_calls(server) == [
+        "system.info",
+        "virt.instance.query",
+        "system.info",
+        "container.query",
+    ]
+    assert state._version == (26, 1)
+
+
+@pytest.mark.parametrize("cached", [None, (25, 10)], ids=["empty", "cached"])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        (0, 0),
+        (26,),
+        (26, 0, 1),
+        (-1, 0),
+        (26, -1),
+        ("26", 0),
+        (True, 0),
+        (26, True),
+        (True, True),
+        (26.0, 0),
+        "26.0",
+        [26, 0],
+    ],
+    ids=repr,
+)
+def test_set_version_rejects_invalid_value_and_keeps_cache(
+    invalid: Any, cached: tuple[int, int] | None
+) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version(cached)
+
+    with pytest.raises(ValueError, match="version"):
+        state.set_version(invalid)
+
+    assert state._version == cached
+
+
+def test_set_version_stores_a_plain_tuple() -> None:
+    class Version(NamedTuple):
+        major: int
+        minor: int
+
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version(Version(26, 0))
+
+    assert type(state._version) is tuple
+    assert state._version == (26, 0)
+
+
+def _state_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "aiotruenas.domain.state"]
+
+
+def _recoveries(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in _state_records(caplog)
+        if r.levelno == logging.DEBUG and "recovered" in r.getMessage()
+    ]
+
+
+def test_set_version_logs_no_recovery_without_a_failing_state(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state.set_version((26, 0))
+        state.set_version((26, 0))
+        state.set_version(None)
+
+    assert not _state_records(caplog)
+
+
+async def test_set_version_resolves_failing_version_detection_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A valid version ends a pending failing state of the version detection
+    (one "recovered" line, like ``get_systeminfo()``); ``None`` and an
+    invalid value leave it."""
+    async with _version_server(None) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                await state.get_container()
+                state.set_version(None)
+                with pytest.raises(ValueError, match="version"):
+                    state.set_version((0, 0))
+                assert not _recoveries(caplog)
+                assert state._fallback_failing.get("detect_version")
+
+                state.set_version((26, 0))
+                state.set_version((26, 0))
+                await state.get_container()
+
+    warnings = [r for r in _state_records(caplog) if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert len(_recoveries(caplog)) == 1
+    assert not state._fallback_failing.get("detect_version")
+    assert _version_gated_calls(server) == [
+        "system.info",
+        "virt.instance.query",
+        "container.query",
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"version": "TrueNAS-25.10.0"}, None],
+    ids=["valid-answer", "malformed-answer"],
+)
+async def test_set_version_during_pending_detection_wins_over_the_answer(
+    answer: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``set_version()`` runs while the lazy detection waits for
+    ``system.info``: the older answer must neither overwrite the cache nor
+    pick the API (nor, if malformed, warn)."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return answer
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                task = asyncio.ensure_future(state.get_container())
+                try:
+                    async with asyncio.timeout(5):
+                        await server.request_seen["system.info"].wait()
+                    state.set_version((26, 0))
+                finally:
+                    release.set()
+                await asyncio.wait_for(task, 5)
+
+    assert _version_gated_calls(server) == ["system.info", "container.query"]
+    assert state._version == (26, 0)
+    assert not state._fallback_failing.get("detect_version")
+    assert not [r for r in _state_records(caplog) if r.levelno >= logging.WARNING]
+
+
+async def test_set_version_none_during_pending_detection_keeps_the_answer() -> None:
+    """Clearing the cache while the detection waits is a no-op: its answer is
+    a fresh detection and is cached (documented on ``set_version()``)."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return {"version": "TrueNAS-25.10.0"}
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            task = asyncio.ensure_future(state.get_container())
+            try:
+                async with asyncio.timeout(5):
+                    await server.request_seen["system.info"].wait()
+                state.set_version(None)
+            finally:
+                release.set()
+            await asyncio.wait_for(task, 5)
+
+    assert _version_gated_calls(server) == ["system.info", "virt.instance.query"]
+    assert state._version == (25, 10)
 
 
 async def test_get_app_derives_running_and_catalog_update_available() -> None:

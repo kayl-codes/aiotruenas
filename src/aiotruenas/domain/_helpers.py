@@ -489,3 +489,21 @@ def _parse_version_tuple(version_str: Any) -> tuple[int, int]:
     if match := re.search(r"(\d{1,9})\.(\d{1,9})", clean_version):
         return int(match[1]), int(match[2])
     return (0, 0)
+
+
+def _is_valid_version_tuple(version: Any) -> bool:
+    """Return True if ``version`` is a usable ``(major, minor)`` tuple.
+
+    Two non-negative ``int`` (``bool`` excluded) other than ``(0, 0)``, which
+    is ``_parse_version_tuple()``'s own "unknown" value and must never be
+    cached as a real version.
+    """
+    return (
+        isinstance(version, tuple)
+        and len(version) == 2
+        and all(
+            isinstance(part, int) and not isinstance(part, bool) and part >= 0
+            for part in version
+        )
+        and version != (0, 0)
+    )
