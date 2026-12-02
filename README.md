@@ -36,7 +36,7 @@ asyncio.run(main())
 ```
 
 `host` is a bare hostname or IP address, without scheme or path (`truenas.local`, `192.168.1.1`);
-an IPv6 literal goes in brackets (`[fe80::1%eth0]`). `TrueNASClient` raises `ValueError` for a host
+an IPv6 literal (`fe80::1%eth0`) works with or without brackets. `TrueNASClient` raises `ValueError` for a host
 with a scheme or path, and for one with a control character (a newline, a tab, ...), because the host
 appears in log lines.
 

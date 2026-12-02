@@ -26,6 +26,11 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ### Fixed
 
+- `TrueNASClient` now accepts an IPv6 literal without brackets (`"::1"`, `"fe80::1%eth0"`). It used to
+  put the host into the URL as it was, so `connect()` failed with `InvalidURI`, and with a `port` the
+  address and the port ran together (`::1:8443`). The client now brackets an IPv6 literal in the URL;
+  a host that already has brackets, a hostname and an IPv4 address are unchanged, and `host` in log
+  lines stays as the caller gave it.
 - `TrueNASState` no longer writes server-supplied free text raw into its log, so a newline or
   control character in it can no longer start a forged log entry. These now show it as a
   `repr`: the reason in the WARNING that announces a failing endpoint (`Failed to update ...`,
