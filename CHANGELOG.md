@@ -58,7 +58,7 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 - `TrueNASClient` now raises `ValueError` for a `host` that contains a control character (a
   newline, a tab, an escape, a line separator, ...), as it already does for a host with a scheme
   or a path. The host is written into several log lines, so a newline in it started a forged log
-  entry. Hostnames and IP addresses are not affected. This is hardening for a value the caller
+  entry. Ordinary hostnames and IP addresses are not affected. This is hardening for a value the caller
   supplies, not a reproduced bug.
 - Exception messages that quote a server value no longer build the quote with a bare `repr()`.
   A value nested past the recursion limit made `repr()` raise `RecursionError` before the
@@ -67,8 +67,9 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   `get_network_interfaces()`, the netdata graph checks, the `job=True` job id, the `core.subscribe`
   subscription id and the `REDIRECT` login now show `<unrepresentable list: RecursionError>` in
   that case, and read as before otherwise. A JSON-RPC `error` that is not an object (a list, a
-  number, ...) reaches `TrueNASCallError` the same way instead of through `str()`; a string error
-  keeps its text. This is hardening, not a reproduced bug: on Python 3.14.7 `json.loads` stops
+  number, ...), and an `error` object whose `message` or `data.reason` is not a string (this
+  includes a failed job's `error`), reach `TrueNASCallError` the same way instead of as the raw
+  value; a string keeps its text. This is hardening, not a reproduced bug: on Python 3.14.7 `json.loads` stops
   parsing a reply nested about 16,900 levels deep, before `repr()` fails at about 20,600.
 - `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
   graph name as a logging argument instead of building it into the message template. A `%` in

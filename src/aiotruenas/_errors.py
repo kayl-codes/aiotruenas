@@ -168,4 +168,9 @@ def build_call_error(error: Any) -> TrueNASCallError:
         reason = data.get("reason")
 
     text = reason or message or _DEFAULT_ERROR_TEXT
+    if not isinstance(text, str):
+        # The server sent a non-string reason or message: keep it out of the
+        # exception's text as a value, as str() of one nested past the
+        # recursion limit would raise when the exception is printed.
+        text = log_repr(text)
     return TrueNASCallError(text, code=code, errname=errname, reason=reason, data=data)

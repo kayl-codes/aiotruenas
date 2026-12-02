@@ -3071,6 +3071,10 @@ async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:
         pytest.param("nas.local\x00", id="nul"),
         pytest.param("nas.local\x1b[2K", id="escape"),
         pytest.param("nas\u2028local", id="line-separator"),
+        pytest.param("nas.local\x7f", id="delete"),
+        pytest.param("nas.local\x85", id="next-line"),
+        pytest.param("nas.local\u202e", id="bidi-override"),
+        pytest.param("nas.local\u200b", id="zero-width-space"),
     ],
 )
 def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
@@ -3079,9 +3083,21 @@ def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
         TrueNASClient(host, API_KEY)
 
 
-@pytest.mark.parametrize("host", ["nas.local", "192.168.1.1", "::1", "nas-1.example"])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "nas.local",
+        "nas.local.",
+        "192.168.1.1",
+        "::1",
+        "fe80::1%eth0",
+        "nas-1.example",
+        "b\u00fccher.example",
+    ],
+)
 def test_client_accepts_a_bare_hostname(host: str) -> None:
-    TrueNASClient(host, API_KEY)
+    client = TrueNASClient(host, API_KEY)
+    assert client._host == host
 
 
 def test_login_redirect_without_a_repr_still_raises_the_connection_error() -> None:
@@ -3119,3 +3135,10 @@ async def test_subscription_id_without_a_repr_still_raises_the_malformed_error(
             ) as excinfo:
                 await client.subscribe("app.stats")
             assert "<unrepresentable list: RecursionError>" in str(excinfo.value)
+
+
+async def test_job_id_message_quotes_a_normal_value() -> None:
+    client = TrueNASClient("nas.local", API_KEY)
+    with pytest.raises(TrueNASMalformedResponseError) as excinfo:
+        await client._wait_for_job("7")
+    assert str(excinfo.value) == "job=True expected an integer job id, got '7'"
