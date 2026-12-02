@@ -2778,7 +2778,10 @@ class TrueNASState:
         response warns once, while no version is yet cached (via
         ``_note_fallback_outcome()``, shared with ``_detect_version()``'s own
         parse of the same field), rather than silently leaving version-gated
-        endpoints on legacy behavior.
+        endpoints on legacy behavior. That warning is skipped, like the rest of
+        the version handling, when :meth:`set_version` supplied a version while
+        the call waited, even if the cache was cleared again before the answer
+        arrived: the next detection reports an unparsable version on its own.
 
         CPU/load/memory/ARC-size stats and interface throughput are not part
         of ``system.info`` itself; ``ensure_vals`` only guarantees their keys
