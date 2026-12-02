@@ -245,8 +245,8 @@ def _check_login_ex_result(result: Any) -> None:
     )
 
 
-#: Characters besides ASCII letters and digits that a zone id may have in the URL.
-_ZONE_ID_EXTRA_CHARS = "._~-"
+#: Characters a zone id may not have: they delimit the parts of a URL.
+_ZONE_ID_RESERVED_CHARS = "[]#?@/:%"
 
 
 def _url_host(host: str) -> str:
@@ -261,8 +261,10 @@ def _url_host(host: str) -> str:
     ``]``, ``#``, ``?``, ``@`` or a space cannot sit inside the brackets of a
     URL. An empty zone id (``"fe80::1%"``) is no use either. Such a host, with
     or without brackets, raises ``ValueError`` instead of failing later in
-    :meth:`TrueNASClient.connect`. A zone id of ASCII letters, digits and
-    ``._~-`` (``eth0``, ``br-lan``, ``eth0.100``, ``12``) is accepted.
+    :meth:`TrueNASClient.connect`. Any other printable ASCII character is
+    accepted (``eth0``, ``br-lan``, ``eth0.100``, ``12``, ``a+b``): Linux
+    allows all of them in an interface name except ``/``, ``:`` and white
+    space, and ``%`` (escaped as ``%25`` in a URL, RFC 6874) is not supported.
     """
     bracketed = host.startswith("[") and host.endswith("]")
     address, has_zone, zone_id = (host[1:-1] if bracketed else host).partition("%")
@@ -272,13 +274,12 @@ def _url_host(host: str) -> str:
         return host
     if has_zone and not (
         zone_id
-        and all(
-            c.isascii() and (c.isalnum() or c in _ZONE_ID_EXTRA_CHARS) for c in zone_id
-        )
+        and all("!" <= c <= "~" and c not in _ZONE_ID_RESERVED_CHARS for c in zone_id)
     ):
         raise ValueError(
-            "Invalid host value. The zone id of an IPv6 address may only have "
-            f"ASCII letters, digits and '{_ZONE_ID_EXTRA_CHARS}', got {host!r}"
+            "Invalid host value. The zone id of an IPv6 address must not be empty "
+            "and may only have printable ASCII characters other than spaces and "
+            f"'{_ZONE_ID_RESERVED_CHARS}', got {host!r}"
         )
     return host if bracketed else f"[{host}]"
 
@@ -308,8 +309,9 @@ class TrueNASClient:
         path (e.g. ``"truenas.local"``), to avoid building a malformed
         WebSocket URL. An IPv6 literal (``"::1"``, ``"fe80::1%eth0"``) may be
         given with or without brackets; the client brackets it in the URL. A
-        zone id may only have ASCII letters, digits and ``._~-``, anything else
-        raises ``ValueError``. A host with a control character (a newline, a
+        zone id may not be empty and may only have printable ASCII characters
+        other than spaces and ``[]#?@/:%``, anything else raises
+        ``ValueError``. A host with a control character (a newline, a
         tab, ...) raises
         ``ValueError`` too: the host appears in log lines, where a newline
         would start a forged entry.

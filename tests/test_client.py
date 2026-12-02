@@ -42,6 +42,7 @@ from aiotruenas.client import (
     _HideLoginFrames,
     _is_unaddressed_error,
     _secret_frame,
+    _url_host,
     _websockets_logger,
 )
 
@@ -3095,7 +3096,8 @@ async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:
     ],
 )
 def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
-    """A control character in the host would start a forged log entry."""
+    """A control character in the host would start a forged log entry; a zone id
+    that cannot sit inside the brackets of a URL would fail only in ``connect()``."""
     with pytest.raises(ValueError, match="Invalid host value"):
         TrueNASClient(host, API_KEY)
 
@@ -3108,6 +3110,7 @@ def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
         "192.168.1.1",
         "[::1]",
         "[fe80::1%eth0]",
+        "[fe80::1%a+b]",
         "nas-1.example",
         "b\u00fccher.example",
     ],
@@ -3130,6 +3133,11 @@ def test_client_accepts_a_bare_hostname(host: str) -> None:
         ("fe80::1%12", "[fe80::1%12]"),
         ("fe80::1%a_b", "[fe80::1%a_b]"),
         ("fe80::1%a~b", "[fe80::1%a~b]"),
+        ("fe80::1%a+b", "[fe80::1%a+b]"),
+        ("fe80::1%a,b", "[fe80::1%a,b]"),
+        ("fe80::1%a^b", "[fe80::1%a^b]"),
+        ("fe80::1%!", "[fe80::1%!]"),
+        ("fe80::1%~", "[fe80::1%~]"),
         ("2001:db8::10", "[2001:db8::10]"),
         ("::ffff:192.0.2.1", "[::ffff:192.0.2.1]"),
     ],
@@ -3149,11 +3157,20 @@ def test_client_brackets_an_ipv6_literal_in_the_url(
 
 
 @pytest.mark.parametrize(
-    "host", ["[::1]", "[fe80::1%eth0]", "nas:8443", "nas.local", "192.0.2.1"]
+    "host",
+    ["[::1]", "[fe80::1%eth0]", "[fe80::1%a+b]", "nas:8443", "nas.local", "192.0.2.1"],
 )
 def test_client_leaves_a_bracketed_host_and_a_name_alone(host: str) -> None:
     client = TrueNASClient(host, API_KEY)
     assert client._url == f"wss://{host}/api/current"
+
+
+@pytest.mark.parametrize("host", ["fe80::1%a/b", "fe80::1%ab", "[fe80::1%a/b]"])
+def test_url_host_rejects_a_zone_id_the_constructor_never_passes_on(host: str) -> None:
+    """``__init__`` turns away ``/`` and DEL first, so only a direct call pins
+    that the zone-id rule itself rejects them."""
+    with pytest.raises(ValueError, match="Invalid host value"):
+        _url_host(host)
 
 
 def test_login_redirect_without_a_repr_still_raises_the_connection_error() -> None:
