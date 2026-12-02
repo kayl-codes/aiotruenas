@@ -128,7 +128,9 @@ A caller that does not call `get_systeminfo()` can update it with `state.set_ver
 `state.set_version(None)` clears it, so the next `get_container()` detects the version again. Apart
 from `None`, anything but a
 `(major, minor)` tuple of non-negative `int` (`bool` excluded) other than `(0, 0)` raises
-`ValueError` and leaves the cache as it was.
+`ValueError` and leaves the cache as it was. A version set while `get_systeminfo()` waits for
+`system.info` takes precedence over that older answer: the call applies the rest of the answer but
+not its version.
 
 `get_arc()`/`get_ups()`/`get_alerts()`/`get_smb()`/`get_update()`/`get_systeminfo()` are the
 exception to the dict-keyed-by-id shape above: they have no natural object id and instead return a
