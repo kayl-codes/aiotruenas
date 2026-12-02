@@ -44,6 +44,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   lines stays as the caller gave it. A zone id may be any printable ASCII text except spaces and
   `[]#?@/:%` (`eth0`, `br-lan`, `eth0.100`, `a+b`); an empty one, or one with such a character or a
   non-ASCII one, raises `ValueError` in the constructor instead of failing later in `connect()`.
+  An empty host and a hostname or IPv4 address with a space or one of `[]#?@` (`nas.local?x`,
+  `user:key@evil.example`, `[fe80::1]%eth0`, `[::1]:8443`, also with a fullwidth look-alike such as
+  `＠`) raise `ValueError` too: they used to pass the constructor and then fail in `connect()` or,
+  with `@`, connect to another host. The message does not repeat the host, which may carry a key.
 - `TrueNASState` no longer writes server-supplied free text raw into its log, so a newline or
   control character in it can no longer start a forged log entry. These now show it as a
   `repr`: the reason in the WARNING that announces a failing endpoint (`Failed to update ...`,

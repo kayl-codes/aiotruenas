@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import ssl
+import unicodedata
 from collections.abc import Callable
 from typing import Any, Self
 
@@ -248,13 +249,24 @@ def _check_login_ex_result(result: Any) -> None:
 #: Characters a zone id may not have: they delimit the parts of a URL.
 _ZONE_ID_RESERVED_CHARS = "[]#?@/:%"
 
+#: Characters a host that is not an IPv6 literal may not have: brackets belong
+#: only around an IPv6 address, and ``#``, ``?`` and ``@`` would end the host
+#: in a URL (``u:p@evil.example`` connects to ``evil.example``).
+_HOST_RESERVED_CHARS = "[]#?@ "
+
 
 def _url_host(host: str) -> str:
     """Return ``host`` as it goes into a URL: an IPv6 literal gets its brackets.
 
     Only text that parses as an IPv6 address (a zone id such as ``%eth0``
     included) is bracketed. A name with a colon in it (``"nas:8443"``) is left
-    alone, as is a host that already has its brackets.
+    alone, as is a host that already has its brackets. A host that is not an
+    IPv6 literal may not be empty or have a space or any of ``[]#?@``, also as
+    a look-alike that Unicode folds into one (``"nas.local?x"``,
+    ``"user:key@evil.example"``, ``"[fe80::1]%eth0"``, ``"[::1]:8443"``):
+    ``ValueError``, as the URL would otherwise name another host or fail only
+    in :meth:`connect`. The message does not repeat the host, which may carry
+    a key.
 
     The address is parsed without its zone id, which is checked here:
     ``ipaddress`` takes any text as a zone id, but one with a character such as
@@ -271,6 +283,17 @@ def _url_host(host: str) -> str:
     try:
         ipaddress.IPv6Address(address)
     except ValueError:
+        # NFKC: urllib turns a fullwidth "＠" into "@" and rejects the URL.
+        if not host or any(
+            c in _HOST_RESERVED_CHARS for c in unicodedata.normalize("NFKC", host)
+        ):
+            # The value is left out of the message: it may be "user:key@host".
+            raise ValueError(
+                "Invalid host value. It is not a valid IPv6 address, and a hostname "
+                "or an IPv4 address may not be empty or have a space or any of "
+                f"'{_HOST_RESERVED_CHARS.strip()}' (brackets belong only around an "
+                "IPv6 address, and the port goes in the 'port' argument)"
+            ) from None
         return host
     if has_zone and not (
         zone_id
@@ -279,7 +302,7 @@ def _url_host(host: str) -> str:
         raise ValueError(
             "Invalid host value. The zone id of an IPv6 address must not be empty "
             "and may only have printable ASCII characters other than spaces and "
-            f"'{_ZONE_ID_RESERVED_CHARS}', got {host!r}"
+            f"'{_ZONE_ID_RESERVED_CHARS}'"
         )
     return host if bracketed else f"[{host}]"
 
@@ -314,7 +337,9 @@ class TrueNASClient:
         ``ValueError``. A host with a control character (a newline, a
         tab, ...) raises
         ``ValueError`` too: the host appears in log lines, where a newline
-        would start a forged entry.
+        would start a forged entry. So does a hostname or IPv4 address with a
+        space or one of ``[]#?@``: it would name another host in the URL or
+        fail only in :meth:`connect`.
 
         ``username`` is the TrueNAS user that owns ``api_key``. With it, the
         login uses ``auth.login_ex`` (mechanism ``API_KEY_PLAIN``), which
