@@ -69,11 +69,14 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   `auth.login_with_api_key` (`[api_key]`, removal planned for TrueNAS 27/28), then `auth.me` to
   learn the owner (`TrueNASClient.username`), so later reconnects use `auth.login_ex`; `ENOMETHOD`
   on the legacy login raises `TrueNASAuthenticationError` asking for the username. Never log a
-  login payload, it carries the key. Both login requests go out as `_secret_frame`s (params padded
-  with whitespace), because websockets' DEBUG frame log shows each frame's first 48 and last 24
-  characters. That only works for `WEBSOCKETS_MAX_LOG_SIZE` from 1 to 32768; outside it the login
-  logs one warning. Full SCRAM-SHA-512 / channel
-  binding auth is explicitly **out of scope** for this step — a possible later addition, not required
+  login payload, it carries the key. websockets' DEBUG frame log shows each frame's first 48 and
+  last 24 characters (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), so two layers keep the key out:
+  the client's connections log through `websockets.client.aiotruenas` (a child of
+  `websockets.client`, created on the first connect), whose `_HideLoginFrames`
+  filter replaces any logged `auth.login*` frame by a placeholder, for every log size; and both
+  login requests go out as `_secret_frame`s (params padded with whitespace, at most 2048 each
+  side: TrueNAS closes an anonymous connection that sends more than 8 kB). Full SCRAM-SHA-512 /
+  channel binding auth is explicitly **out of scope** for this step — a possible later addition, not required
   for TrueNAS 25.04+.
 
 ## Non-goals (see PROMPT.md for full rationale)

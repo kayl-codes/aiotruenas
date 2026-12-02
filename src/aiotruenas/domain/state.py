@@ -25,6 +25,7 @@ from logging import getLogger
 from typing import Any, TypedDict, cast
 
 from .._errors import is_method_not_found
+from .._logtext import LazyRepr
 from ..client import TrueNASClient
 from ..exceptions import TrueNASCallError, TrueNASError
 from ._helpers import (
@@ -515,13 +516,18 @@ def _alert_level(alert: dict[str, Any]) -> str:
         full_repr = f"<deeply nested {type(level).__name__}>"
     level_repr = full_repr[:_ALERT_LEVEL_REPR_MAX]
     key = hashlib.sha256(full_repr.encode("utf-8", "surrogatepass")).digest()
+    # The uuid is remote text and, unlike a pool or disk id, not a dict key, so
+    # it can be a list or dict nested past the recursion limit. It becomes text
+    # only when the record is emitted: a repeat (logged on every poll) costs
+    # nothing while DEBUG is off.
+    uuid = LazyRepr(alert.get("uuid"))
     if key in _WARNED_ALERT_LEVELS or (
         len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX
     ):
         _LOGGER.debug(
             "Unrecognized level %s on alert %s, treating as %s",
             level_repr,
-            alert.get("uuid"),
+            uuid,
             _ALERT_LEVEL_UNKNOWN,
         )
     else:
@@ -530,7 +536,7 @@ def _alert_level(alert: dict[str, Any]) -> str:
             "Unrecognized TrueNAS alert level %s (alert %s), treating as %s; "
             "please report this at https://github.com/kayl-codes/aiotruenas/issues",
             level_repr,
-            alert.get("uuid"),
+            uuid,
             _ALERT_LEVEL_UNKNOWN,
         )
         if len(_WARNED_ALERT_LEVELS) >= _WARNED_ALERT_LEVELS_MAX:
@@ -1154,7 +1160,7 @@ class TrueNASState:
         ):
             if available is not None and total is not None:
                 _LOGGER.debug(
-                    "Implausible capacity for pool %s (available=%s, total=%s, "
+                    "Implausible capacity for pool %r (available=%s, total=%s, "
                     "used=%s), reporting it as unknown",
                     uid,
                     available,
@@ -1170,7 +1176,7 @@ class TrueNASState:
             # is available + used by construction): derive allocated so it
             # can't contradict available/usage instead of reporting both.
             _LOGGER.debug(
-                "Inconsistent capacity for pool %s (allocated=%s + free=%s != "
+                "Inconsistent capacity for pool %r (allocated=%s + free=%s != "
                 "size=%s), deriving allocated from size - free",
                 uid,
                 used,
@@ -1370,7 +1376,8 @@ class TrueNASState:
             self._note_fallback_outcome(
                 key,
                 failed=True,
-                warning=f"Failed to query '{graph_name}' UPS netdata graph: %s",
+                warning="Failed to query '%s' UPS netdata graph: %s",
+                args=(graph_name,),
                 reason=result,
             )
             return None
@@ -1386,20 +1393,22 @@ class TrueNASState:
                     "'%s' UPS netdata graph returned no usable reading this "
                     "poll (keeping previous value, if any): %s",
                     graph_name,
-                    result,
+                    LazyRepr(result),
                 )
                 return None
             self._note_fallback_outcome(
                 key,
                 failed=True,
-                warning=f"Malformed '{graph_name}' UPS netdata graph response: %s",
+                warning="Malformed '%s' UPS netdata graph response: %s",
+                args=(graph_name,),
                 reason=result,
             )
             return None
         self._note_fallback_outcome(
             key,
             failed=False,
-            recovered=f"'{graph_name}' UPS netdata graph query recovered",
+            recovered="'%s' UPS netdata graph query recovered",
+            args=(graph_name,),
         )
         return value
 
@@ -2038,9 +2047,9 @@ class TrueNASState:
             # remote input and must not reach the log unescaped.
             _LOGGER.debug(
                 "'directoryservices.config' is not available on this TrueNAS "
-                "release (code=%r, errname=%r); reporting no directory service",
-                err.code,
-                err.errname,
+                "release (code=%s, errname=%s); reporting no directory service",
+                LazyRepr(err.code),
+                LazyRepr(err.errname),
             )
         self._ds["directoryservices"] = {}
         # Nothing was fetched this poll, so there is no stale value to report.
@@ -2202,10 +2211,11 @@ class TrueNASState:
         # Logged once at INFO below, not through _note_fallback_outcome()'s
         # warning, but the cached count stays in stale_endpoints for good.
         self._fallback_failing[_KEY_SMB_STATUS] = True
+        # Its message is whatever the server sent, a nested list included.
         _LOGGER.info(
             "'smb.status' was refused (%s); it needs an API key with the "
             "FULL_ADMIN role, so the SMB connection count is no longer queried",
-            err,
+            LazyRepr(err),
         )
         return True
 
@@ -2351,8 +2361,7 @@ class TrueNASState:
                         disk_map[key] = uid
                     elif disk_map[key] != uid:
                         _LOGGER.debug(
-                            "Disk mapping collision: key '%s' resolves to "
-                            "both %s and %s",
+                            "Disk mapping collision: key %r resolves to both %r and %r",
                             key,
                             disk_map[key],
                             uid,
@@ -2487,7 +2496,7 @@ class TrueNASState:
             _LOGGER.debug(
                 "Disk-temp netdata graph returned no usable reading this "
                 "poll (falling back to 'disk.temperatures'): %s",
-                graph_data,
+                LazyRepr(graph_data),
             )
             return None
         self._note_fallback_outcome(
@@ -2504,6 +2513,7 @@ class TrueNASState:
         failed: bool,
         warning: str = "",
         recovered: str = "",
+        args: tuple[object, ...] = (),
         reason: object = None,
     ) -> None:
         """Track a cached-fallback code path's failing/recovered state.
@@ -2529,17 +2539,31 @@ class TrueNASState:
         formatting and is silently swallowed by ``Handler.handleError()``.
         Falling back to a generic message keyed by ``key`` keeps that
         mistake visible instead of silently dropping the log line.
+
+        A value that belongs in the message (a graph name) goes in ``args``
+        and is filled into the template's leading placeholders --
+        ``warning`` gets ``args`` followed by ``reason``, ``recovered`` gets
+        ``args`` -- never into the template itself: a ``%`` in an
+        interpolated value would break the deferred formatting the same way.
+        ``args`` is for internal text (a graph or method name from this
+        module's constants); text that came from the server belongs in
+        ``reason``, which is logged as a ``repr``.
         """
         if failed:
             if not self._fallback_failing.get(key, False):
+                # ``reason`` is remote input (a server error message, a
+                # malformed payload): log its repr so a newline or control
+                # character in it cannot forge log entries. Text is made when
+                # the record is emitted, so a disabled level costs nothing.
+                reason_text = LazyRepr(reason)
                 if warning:
-                    _LOGGER.warning(warning, reason)
+                    _LOGGER.warning(warning, *args, reason_text)
                 else:
-                    _LOGGER.warning("Fallback path '%s' failed: %s", key, reason)
+                    _LOGGER.warning("Fallback path '%s' failed: %s", key, reason_text)
                 self._fallback_failing[key] = True
         elif self._fallback_failing.pop(key, False):
             if recovered:
-                _LOGGER.debug(recovered)
+                _LOGGER.debug(recovered, *args)
             else:
                 _LOGGER.debug("Fallback path '%s' recovered", key)
 
@@ -2593,12 +2617,13 @@ class TrueNASState:
             self._note_fallback_outcome(
                 key,
                 failed=True,
-                warning=f"Malformed {method!r} response: %s",
+                warning="Malformed %r response: %s",
+                args=(method,),
                 reason=raw,
             )
         else:
             self._note_fallback_outcome(
-                key, failed=False, recovered=f"{method!r} recovered"
+                key, failed=False, recovered="%r recovered", args=(method,)
             )
 
     async def _fallback_disk_temperatures(self, stale_uids: list[Hashable]) -> None:
@@ -2650,7 +2675,7 @@ class TrueNASState:
             if matched is None:
                 _LOGGER.debug(
                     "No matching temperature entry in 'disk.temperatures' "
-                    "for disk uid=%s (candidates: %s)",
+                    "for disk uid=%r (candidates: %s)",
                     uid,
                     [key for key in candidates if isinstance(key, str)],
                 )
@@ -2658,7 +2683,9 @@ class TrueNASState:
                 vals["temperature"] = matched
             else:
                 _LOGGER.debug(
-                    "Invalid temperature value %r for disk uid=%s", matched, uid
+                    "Invalid temperature value %s for disk uid=%r",
+                    LazyRepr(matched),
+                    uid,
                 )
 
     async def get_systeminfo(self) -> _SystemInfoMap:
@@ -2851,7 +2878,8 @@ class TrueNASState:
                 self._note_fallback_outcome(
                     key,
                     failed=True,
-                    warning=f"Failed to update '{graph_name}' systemstat graph: %s",
+                    warning="Failed to update '%s' systemstat graph: %s",
+                    args=(graph_name,),
                     reason=result,
                 )
                 continue
@@ -2861,17 +2889,16 @@ class TrueNASState:
                 self._note_fallback_outcome(
                     key,
                     failed=False,
-                    recovered=f"'{graph_name}' systemstat graph recovered",
+                    recovered="'%s' systemstat graph recovered",
+                    args=(graph_name,),
                 )
             else:
                 stale.add(graph_name)
                 self._note_fallback_outcome(
                     key,
                     failed=True,
-                    warning=(
-                        f"'{graph_name}' systemstat graph returned no usable "
-                        "reading: %s"
-                    ),
+                    warning="'%s' systemstat graph returned no usable reading: %s",
+                    args=(graph_name,),
                     reason=result,
                 )
         return stale

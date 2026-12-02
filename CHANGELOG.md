@@ -35,14 +35,72 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ### Fixed
 
+- `TrueNASState` no longer writes server-supplied free text raw into its log, so a newline or
+  control character in it can no longer start a forged log entry. These now show it as a
+  `repr`: the reason in the WARNING that announces a failing endpoint (`Failed to update ...`,
+  `Malformed ... response`: a server error message or payload), the INFO line for a refused
+  `smb.status`, the alert `uuid` in the unrecognized-alert-level lines, the pool id in the pool
+  capacity DEBUG lines, and the disk name and id in the disk-mapping and disk-temperature DEBUG
+  lines (including the line for a non-numeric `disk.temperatures` value). Log text changes only
+  in form: an error now reads `TrueNASCallError('...')` and a string is quoted. A reason that
+  cannot be turned into text (a payload nested deeper than the recursion limit) shows as
+  `<unrepresentable list: RecursionError>` instead of aborting the refresh that reports it. The
+  same placeholder replaces a server value that cannot be turned into text in the alert-level
+  lines (the alert `uuid`), the invalid-temperature line, the refused-`smb.status` line and the
+  missing-`directoryservices.config` line, so none of them loses its log record. Those values
+  are turned into text only when logging emits the record, so a disabled log level costs nothing.
+- The same hardening for the rest of the library's log lines that carry server text. `TrueNASClient`
+  now logs the `auth.me` error, the rejected `core.set_options` call and the websocket close
+  reason as a `repr`, and `TrueNASSystem` does the same for a failed netdata graph (the "also
+  failed", "failed" and "not available on server" DEBUG lines) and for the entries the
+  `interface.query` warning lists. `TrueNASState`'s two "no usable reading" DEBUG lines (the UPS
+  and the disk-temperature netdata graph) now log the payload the same way. The certificate-date
+  DEBUG line of the domain normalizer quotes the date. Log text changes only in form: an error reads `TrueNASCallError('...')` and a
+  string is quoted (the `auth.me` and `core.set_options` lines show the error's `reason`, else
+  its `message`, cut to 500 characters, taken straight from the server's error object: its
+  other fields, such as a `trace`, stay out of the log, and a malformed error cannot abort the
+  login while an exception is being built from it). A value
+  that cannot be turned into text shows as `<unrepresentable list: RecursionError>` and keeps its
+  log record, and a DEBUG line that is not emitted costs no traversal of the value. This is hardening, not a reproduced bug. Exception
+  texts (`TrueNASMalformedResponseError` messages) are not log arguments; the next two entries
+  cover them.
+- `TrueNASClient` now raises `ValueError` for a `host` that contains a control character (a
+  newline, a tab, an escape, a line separator, ...), as it already does for a host with a scheme
+  or a path. The host is written into several log lines, so a newline in it started a forged log
+  entry. Ordinary hostnames and IP addresses are not affected; an IPv6 literal still goes in
+  brackets (`[::1]`), as before. This is hardening for a value the caller supplies, not a reproduced
+  bug.
+- Exception messages that quote a server value no longer build the quote with a bare `repr()`.
+  A value nested past the recursion limit made `repr()` raise `RecursionError` before the
+  intended exception existed, so the caller got a `RecursionError` instead of a
+  `TrueNASMalformedResponseError`. The messages of `get_system_id()`, `get_system_info()`,
+  `get_network_interfaces()`, the netdata graph checks, the `job=True` job id, the `core.subscribe`
+  subscription id and the `REDIRECT` login now show `<unrepresentable list: RecursionError>` in
+  that case, and read as before otherwise. A JSON-RPC `error` that is not an object (a list, a
+  number, ...), and an `error` object whose `message` or `data.reason` is not a string (this
+  includes a failed job's `error`), reach `TrueNASCallError` the same way instead of as the raw
+  value; a string keeps its text. This is hardening, not a reproduced bug: on Python 3.14.7 `json.loads` stops
+  parsing a reply nested about 16,900 levels deep, before `repr()` fails at about 20,600.
+- `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
+  graph name as a logging argument instead of building it into the message template. A `%` in
+  a name would have made the deferred formatting fail, so the record was dropped (with a
+  logging-error traceback on stderr). Today the names are fixed constants without a `%`, so this
+  is hardening and no log text changes. The same goes for the RPC method name in the "Malformed
+  ... response" line of the list endpoints.
 - The API key no longer appears in websockets' DEBUG frame log. That log shows the first 48 and
-  the last 24 characters of each text frame, which exposed the last characters of the key on
-  the `auth.login_with_api_key` frame. Both login requests now pad their params with whitespace,
-  which is insignificant in JSON, so no character of the key falls into the logged head or tail,
-  whatever the key's length. The padding follows `WEBSOCKETS_MAX_LOG_SIZE` but stops at 32768
-  characters. With a value of 0 or less, or above 32768, the padding cannot (reliably) hide
-  the key, so the login logs one warning (without the key) that `websockets` DEBUG logging may
-  show it.
+  the last 24 characters of each text frame (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), which
+  exposed the last characters of the key on the `auth.login_with_api_key` frame. The client's
+  connections now log through the logger `websockets.client.aiotruenas`, a child of
+  `websockets.client`: level and handlers set on `websockets` or `websockets.client` still apply,
+  but a logging filter on `websockets.client` or a match on that logger's name no longer sees
+  them. While `websockets.client` or a logger above it is disabled, the client's logger drops
+  its records too, so they reach no handler (a disabled logger does not silence its children by
+  itself). A login request, whatever `WEBSOCKETS_MAX_LOG_SIZE` is, shows as
+  `TEXT '<login request hidden>'`, and
+  that includes a `call()` of a login method. Both login requests also pad their params with
+  whitespace (insignificant in JSON), at most 2048 characters on each side, because TrueNAS closes
+  a connection that has not logged in yet when it sends more than 8 kB (seen live: close code
+  1007 for a login frame of 65 kB).
 - An error reply with `"id": null` during `connect()` (JSON-RPC 2.0 sends it when the server
   cannot tell which request failed) no longer ends as a timeout. Only one request is in flight
   there, so the reply counts as its answer and raises `TrueNASCallError` at once. The login
