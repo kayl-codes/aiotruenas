@@ -9,6 +9,7 @@ import logging
 import socket
 import ssl
 import sys
+import traceback
 from collections.abc import Callable
 from typing import cast
 
@@ -3199,13 +3200,19 @@ def test_client_leaves_a_bracketed_host_and_a_name_alone(host: str) -> None:
     assert client._url == f"wss://{host}/api/current"
 
 
-def test_a_rejected_host_is_not_repeated_in_the_message() -> None:
+@pytest.mark.parametrize(
+    "host", ["user:secret-key@evil.example", "secret-key@x.example"]
+)
+def test_a_rejected_host_is_not_repeated_in_the_message(host: str) -> None:
     """A host with ``@`` is often ``user:key@host``: the key must not end up in
-    the exception text, and so not in a log or traceback."""
+    the exception text, and so not in a log or traceback. The host is a
+    parameter so that the call line a traceback quotes does not hold the key."""
     with pytest.raises(ValueError, match="Invalid host value") as excinfo:
-        TrueNASClient("user:secret-key@evil.example", API_KEY)
+        TrueNASClient(host, API_KEY)
     assert "secret-key" not in str(excinfo.value)
-    assert excinfo.value.__cause__ is None
+    # The ipaddress error that led here quotes the host: without ``from None``
+    # it would still print in the traceback, as the context of this error.
+    assert "secret-key" not in "".join(traceback.format_exception(excinfo.value))
 
 
 @pytest.mark.parametrize("host", ["fe80::1%secret-key@x", "[fe80::1%secret-key?x]"])

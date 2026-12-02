@@ -4,7 +4,8 @@ Not part of the library's public surface and not run by CI. Reads connection
 details from the environment so it can never accidentally run (or leak
 secrets) in CI or another developer's shell:
 
-    TRUENAS_HOST         required, bare hostname/IP (may include ":port")
+    TRUENAS_HOST         required, bare hostname/IP (may include ":port",
+                         also as "[::1]:8443" for an IPv6 address)
     TRUENAS_API_KEY      required
     TRUENAS_API_USER     optional, the user that owns the key; with it the
                          login uses auth.login_ex, without it the legacy
@@ -44,6 +45,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import re
 import sys
 from collections.abc import Awaitable, Callable
 
@@ -233,11 +235,26 @@ async def _check_job_polling(client: TrueNASClient) -> None:
     )
 
 
+def _split_host_port(value: str) -> tuple[str, int | None]:
+    """Split ``host:port`` and ``[ipv6]:port`` into host and port.
+
+    ``TrueNASClient`` takes the port as its own argument and rejects a host
+    with brackets around an IPv6 address plus a port. A bare IPv6 address
+    (``::1``) has no port and is returned as it is.
+    """
+    if match := re.fullmatch(r"\[([^\]]+)\]:(\d+)", value) or re.fullmatch(
+        r"([^:\[\]]+):(\d+)", value
+    ):
+        return match[1], int(match[2])
+    return value, None
+
+
 async def _run(
     host: str, api_key: str, *, verify_ssl: bool, username: str | None
 ) -> None:
+    host, port = _split_host_port(host)
     async with TrueNASClient(
-        host, api_key, verify_ssl=verify_ssl, username=username
+        host, api_key, verify_ssl=verify_ssl, username=username, port=port
     ) as client:
         login = "auth.login_ex" if username else "auth.login_with_api_key"
         print(
