@@ -129,6 +129,12 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   release is not reported. Other call errors, and a missing `directoryservices.status` once the
   config exists, are still raised. A real server answers an unknown method with JSON-RPC `-32601`
   and no `errname`, so the check accepts both.
+- The websocket close reason in the WARNING `TrueNAS websocket connection closed` is no longer
+  read through `ConnectionClosed.code` and `.reason`, which websockets has deprecated since 13.1
+  and which raised a `DeprecationWarning` (an error under `-W error`) on every close. The client
+  reads the received close frame (`ConnectionClosed.rcvd`) instead. The log text does not change:
+  `ABNORMAL_CLOSURE` when the connection ended without a close frame, a close code with a name by
+  that name, any other code by the reason the server gave, else the exception text.
 
 ## [1.9.0] - 2026-11-03
 

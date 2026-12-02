@@ -14,7 +14,7 @@ from typing import Any, Self
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
-from websockets.frames import Frame
+from websockets.frames import CloseCode, Frame
 from websockets.protocol import State
 
 from ._errors import (
@@ -305,6 +305,22 @@ def _url_host(host: str) -> str:
             f"'{_ZONE_ID_RESERVED_CHARS}'"
         )
     return host if bracketed else f"[{host}]"
+
+
+def _close_detail(exc: BaseException) -> str | None:
+    """Return what a closed connection says about why: a code name or the reason.
+
+    Reads ``exc.rcvd`` (the close frame the server sent), as ``ConnectionClosed.code``
+    and ``.reason`` are deprecated. Without a received frame the closure was
+    abnormal; a code that has a name (a ``CloseCode``) is reported by that name,
+    any other code by the reason the server gave. Any other error gives its
+    ``reason`` attribute if it has one (``ssl.SSLError`` does), else ``None``.
+    """
+    if not isinstance(exc, ConnectionClosed):
+        return getattr(exc, "reason", None) or None
+    rcvd = exc.rcvd
+    code = CloseCode.ABNORMAL_CLOSURE if rcvd is None else rcvd.code
+    return getattr(code, "name", None) or (rcvd.reason if rcvd else "") or None
 
 
 class TrueNASClient:
@@ -673,11 +689,8 @@ class TrueNASClient:
         try:
             return await ws.recv(), None
         except (OSError, WebSocketException) as exc:
-            reason = getattr(getattr(exc, "code", None), "name", None) or getattr(
-                exc, "reason", None
-            )
             # The server chooses the close reason, so it is logged as a repr.
-            detail = reason or str(exc)
+            detail = _close_detail(exc) or str(exc)
             _LOGGER.warning(
                 "TrueNAS websocket connection closed (%s): %s",
                 exc.__class__.__name__,

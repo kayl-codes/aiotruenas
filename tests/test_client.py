@@ -10,6 +10,7 @@ import socket
 import ssl
 import sys
 import traceback
+import warnings
 from collections.abc import Callable
 from typing import cast
 
@@ -18,7 +19,7 @@ import trustme
 from fake_server import NO_RESULT, FakeTrueNASServer, RawEnvelope
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosedError
-from websockets.frames import Close, Frame, Opcode
+from websockets.frames import Close, CloseCode, Frame, Opcode
 from websockets.protocol import State
 from websockets.uri import parse_uri
 
@@ -40,6 +41,7 @@ from aiotruenas.client import (
     _LOGIN_FRAME_HEAD,
     _LOGIN_FRAME_PLACEHOLDER,
     _check_login_ex_result,
+    _close_detail,
     _HideLoginFrames,
     _is_unaddressed_error,
     _secret_frame,
@@ -2872,6 +2874,50 @@ async def test_close_without_a_reason_still_says_so(caplog) -> None:
         await TrueNASClient._receive_message(ws)
     records = [r for r in caplog.records if "connection closed" in r.getMessage()]
     assert "no reason provided" in records[0].getMessage()
+
+
+def _ssl_error(reason: str) -> ssl.SSLError:
+    error = ssl.SSLError(1, "[SSL] long OpenSSL text")
+    error.reason = reason
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        pytest.param(ConnectionClosedError(None, None), "ABNORMAL_CLOSURE", id="none"),
+        pytest.param(
+            ConnectionClosedError(Close(1011, "overloaded"), None),
+            "overloaded",
+            id="int-code-gives-the-reason",
+        ),
+        pytest.param(
+            ConnectionClosedError(Close(CloseCode.INTERNAL_ERROR, "overloaded"), None),
+            "INTERNAL_ERROR",
+            id="named-code-gives-the-name",
+        ),
+        pytest.param(
+            ConnectionClosedError(Close(4000, ""), None), None, id="no-reason-no-name"
+        ),
+        pytest.param(OSError("reset"), None, id="not-a-close"),
+        pytest.param(
+            _ssl_error("WRONG_VERSION_NUMBER"), "WRONG_VERSION_NUMBER", id="ssl"
+        ),
+    ],
+)
+async def test_close_detail_is_logged_without_the_deprecated_attributes(
+    error: BaseException, detail: str | None, caplog
+) -> None:
+    """``ConnectionClosed.code`` and ``.reason`` warn: a warning here fails."""
+    ws = cast(ClientConnection, _ClosedWebSocket(error))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            await TrueNASClient._receive_message(ws)
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert records[0].getMessage().endswith(f": {(detail or str(error))!r}")
+    assert _close_detail(error) == detail
 
 
 def _nested_beyond_the_recursion_limit() -> list:
