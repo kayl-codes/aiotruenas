@@ -3093,6 +3093,28 @@ async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:
         pytest.param("[fe80::1%]", id="bracketed-ipv6-zone-empty"),
         pytest.param("[fe80::1%a#b]", id="bracketed-ipv6-zone-fragment"),
         pytest.param("[fe80::1%a]b]", id="bracketed-ipv6-zone-closing-bracket"),
+        pytest.param("nas.local?x", id="name-query"),
+        pytest.param("nas.local#x", id="name-fragment"),
+        pytest.param("user:key@evil.example", id="name-userinfo"),
+        pytest.param("nas local", id="name-space"),
+        pytest.param("192.0.2.1?x", id="ipv4-query"),
+        pytest.param("[fe80::1]%eth0", id="brackets-around-the-address-only"),
+        pytest.param("[fe80::1", id="ipv6-unbalanced-opening-bracket"),
+        pytest.param("fe80::1]", id="ipv6-unbalanced-closing-bracket"),
+        pytest.param("[nas.local]", id="bracketed-name"),
+        pytest.param("[192.0.2.1]", id="bracketed-ipv4"),
+        pytest.param("[::1]?x", id="ipv6-brackets-then-query"),
+        pytest.param("[::1]:8443", id="bracketed-ipv6-with-port"),
+        pytest.param("[fe80::1%eth0]:8443", id="bracketed-ipv6-zone-with-port"),
+        pytest.param("[fe80::g]", id="bracketed-ipv6-typo"),
+        pytest.param("nas.local ", id="name-trailing-space"),
+        pytest.param(" nas.local", id="name-leading-space"),
+        pytest.param("::1 ", id="ipv6-trailing-space"),
+        pytest.param("", id="empty"),
+        pytest.param("nas.local＠evil", id="fullwidth-userinfo"),
+        pytest.param("nas.local＃x", id="fullwidth-fragment"),
+        pytest.param("nas.local？x", id="fullwidth-query"),
+        pytest.param("［nas.local］", id="fullwidth-brackets"),
     ],
 )
 def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
@@ -3158,11 +3180,32 @@ def test_client_brackets_an_ipv6_literal_in_the_url(
 
 @pytest.mark.parametrize(
     "host",
-    ["[::1]", "[fe80::1%eth0]", "[fe80::1%a+b]", "nas:8443", "nas.local", "192.0.2.1"],
+    [
+        "[::1]",
+        "[fe80::1%eth0]",
+        "[fe80::1%a+b]",
+        "nas:8443",
+        "nas.local",
+        "nas.local.",
+        "nas",
+        "nas_1.local",
+        "nas-1.example",
+        "192.0.2.1",
+        "bücher.example",
+    ],
 )
 def test_client_leaves_a_bracketed_host_and_a_name_alone(host: str) -> None:
     client = TrueNASClient(host, API_KEY)
     assert client._url == f"wss://{host}/api/current"
+
+
+def test_a_rejected_host_is_not_repeated_in_the_message() -> None:
+    """A host with ``@`` is often ``user:key@host``: the key must not end up in
+    the exception text, and so not in a log or traceback."""
+    with pytest.raises(ValueError, match="Invalid host value") as excinfo:
+        TrueNASClient("user:secret-key@evil.example", API_KEY)
+    assert "secret-key" not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
 
 
 @pytest.mark.parametrize("host", ["fe80::1%a/b", "fe80::1%ab", "[fe80::1%a/b]"])
