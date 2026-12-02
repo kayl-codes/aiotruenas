@@ -69,8 +69,9 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   `auth.login_with_api_key` (`[api_key]`, removal planned for TrueNAS 27/28), then `auth.me` to
   learn the owner (`TrueNASClient.username`), so later reconnects use `auth.login_ex`; `ENOMETHOD`
   on the legacy login raises `TrueNASAuthenticationError` asking for the username. Never log a
-  login payload, it carries the key. websockets' DEBUG frame log shows each frame's first 48 and
-  last 24 characters (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), so two layers keep the key out:
+  login payload, it carries the key. websockets' DEBUG frame log shows each text frame's first 48
+  and last 24 characters by default (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), so two layers
+  keep the key out:
   the client's connections log through `websockets.client.aiotruenas` (a child of
   `websockets.client`, created on the first connect), whose `_HideLoginFrames`
   filter replaces any logged `auth.login*` frame by a placeholder, for every log size; and both
@@ -86,9 +87,11 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   await and skips only the answer's version, and the lazy detection checks whether the cache is
   still empty (a version set meanwhile wins, and then a failing `system.info` call is only logged
   at DEBUG). Keep that rule when touching either path.
-- **Server and caller text**: text from the server goes into log lines only as `LazyRepr(value)`
-  with `%s`, and into exception messages as `log_repr(value)` (both in `_logtext.py`;
-  `error_for_log()` and `build_call_error()` in `_errors.py` do it for a JSON-RPC `error`).
+- **Server and caller text**: text from the server goes into log lines only as a repr
+  (`LazyRepr(value)` with `%s`; a plain `str` may use `%r`), and exception messages that quote a
+  server value use `log_repr(value)` (both in `_logtext.py`). For a JSON-RPC `error`,
+  `error_for_log()` and `build_call_error()` in `_errors.py` do this; `build_call_error()` keeps a
+  string `error`, `message` or `data.reason` as the exception's text.
   `TrueNASClient.__init__` rejects an empty host and a host with a scheme, a path or a control
   character; `_url_host()` brackets an IPv6 literal and checks its zone id, and rejects a space or
   one of `[]#?@` in any other host. The rules for log lines, with their reasons, are in
