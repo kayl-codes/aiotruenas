@@ -245,18 +245,42 @@ def _check_login_ex_result(result: Any) -> None:
     )
 
 
+#: Characters besides ASCII letters and digits that a zone id may have in the URL.
+_ZONE_ID_EXTRA_CHARS = "._~-"
+
+
 def _url_host(host: str) -> str:
     """Return ``host`` as it goes into a URL: an IPv6 literal gets its brackets.
 
     Only text that parses as an IPv6 address (a zone id such as ``%eth0``
     included) is bracketed. A name with a colon in it (``"nas:8443"``) is left
     alone, as is a host that already has its brackets.
+
+    The address is parsed without its zone id, which is checked here:
+    ``ipaddress`` takes any text as a zone id, but one with a character such as
+    ``]``, ``#``, ``?``, ``@`` or a space cannot sit inside the brackets of a
+    URL. An empty zone id (``"fe80::1%"``) is no use either. Such a host, with
+    or without brackets, raises ``ValueError`` instead of failing later in
+    :meth:`TrueNASClient.connect`. A zone id of ASCII letters, digits and
+    ``._~-`` (``eth0``, ``br-lan``, ``eth0.100``, ``12``) is accepted.
     """
+    bracketed = host.startswith("[") and host.endswith("]")
+    address, has_zone, zone_id = (host[1:-1] if bracketed else host).partition("%")
     try:
-        ipaddress.IPv6Address(host)
+        ipaddress.IPv6Address(address)
     except ValueError:
         return host
-    return f"[{host}]"
+    if has_zone and not (
+        zone_id
+        and all(
+            c.isascii() and (c.isalnum() or c in _ZONE_ID_EXTRA_CHARS) for c in zone_id
+        )
+    ):
+        raise ValueError(
+            "Invalid host value. The zone id of an IPv6 address may only have "
+            f"ASCII letters, digits and '{_ZONE_ID_EXTRA_CHARS}', got {host!r}"
+        )
+    return host if bracketed else f"[{host}]"
 
 
 class TrueNASClient:
@@ -284,7 +308,9 @@ class TrueNASClient:
         path (e.g. ``"truenas.local"``), to avoid building a malformed
         WebSocket URL. An IPv6 literal (``"::1"``, ``"fe80::1%eth0"``) may be
         given with or without brackets; the client brackets it in the URL. A
-        host with a control character (a newline, a tab, ...) raises
+        zone id may only have ASCII letters, digits and ``._~-``, anything else
+        raises ``ValueError``. A host with a control character (a newline, a
+        tab, ...) raises
         ``ValueError`` too: the host appears in log lines, where a newline
         would start a forged entry.
 
