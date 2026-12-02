@@ -1629,7 +1629,9 @@ class TrueNASState:
         Synchronous and lock-free, so it may run while a ``get_*()`` call is
         waiting for TrueNAS. A ``system.info`` answer that arrives for the
         lazy detection after a version was set meanwhile never overwrites it
-        (see ``_detect_version()``). ``get_systeminfo()`` does: its fresh
+        (see ``_detect_version()``), and an error of that call does not
+        discard it either: it is logged at DEBUG and the version set
+        meanwhile is used. ``get_systeminfo()`` does overwrite: its fresh
         server answer replaces a version set while it was waiting. If the
         cache is cleared while the detection is waiting, its answer is still
         accepted and cached: it is a fresh detection, which is all ``None``
@@ -1656,7 +1658,9 @@ class TrueNASState:
         or clear) or ``get_systeminfo()`` (replace) changes it. A reconnect
         of the client does not, as this ``TrueNASState`` outlives it, so
         after a TrueNAS upgrade the cache stays stale until one of those
-        two refreshes it.
+        two refreshes it. A :class:`TrueNASError` of the ``system.info`` call
+        propagates, unless :meth:`set_version` supplied a version while the
+        call waited: then it is logged at DEBUG and that version is returned.
 
         A malformed (non-dict) ``system.info`` response and a valid response
         with a missing/unparsable ``version`` field both warn once (via
@@ -1683,7 +1687,21 @@ class TrueNASState:
         """
         if self._version is not None:
             return self._version
-        raw = await self._client.call(_SYSTEM_INFO_METHOD)
+        try:
+            raw = await self._client.call(_SYSTEM_INFO_METHOD)
+        except TrueNASError as err:
+            if self._version is None:
+                raise
+            # The call failed, but set_version() supplied a usable version
+            # while it waited, and the version is all this detection is for:
+            # any TrueNASError of system.info is irrelevant then. A broken
+            # connection still surfaces from the query that follows.
+            _LOGGER.debug(
+                "'system.info' failed during version detection, using the "
+                "version set meanwhile: %s",
+                LazyRepr(err),
+            )
+            return self._version
         if self._version is not None:
             # set_version() is synchronous and lock-free, so it can run while
             # this call waits (get_systeminfo() cannot: the caller holds the

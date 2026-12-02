@@ -1867,6 +1867,88 @@ async def test_set_version_during_pending_detection_wins_over_the_answer(
     assert not [r for r in _state_records(caplog) if r.levelno >= logging.WARNING]
 
 
+_SYSTEM_INFO_ERROR = {"error": {"code": -32000, "message": "boom"}}
+
+
+async def test_set_version_during_pending_detection_survives_a_failing_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The ``system.info`` call raises, but ``set_version()`` supplied a
+    usable version while it waited: ``get_container()`` must use it instead
+    of failing, and the skipped error stays visible at DEBUG."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return _SYSTEM_INFO_ERROR
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                task = asyncio.ensure_future(state.get_container())
+                try:
+                    async with asyncio.timeout(5):
+                        await server.request_seen["system.info"].wait()
+                    state.set_version((26, 0))
+                finally:
+                    release.set()
+                await asyncio.wait_for(task, 5)
+
+    assert _version_gated_calls(server) == ["system.info", "container.query"]
+    debug = [r for r in _state_records(caplog) if r.levelno == logging.DEBUG]
+    assert any(
+        "version set meanwhile" in r.getMessage() and "boom" in r.getMessage()
+        for r in debug
+    )
+    assert not [r for r in _state_records(caplog) if r.levelno >= logging.WARNING]
+
+
+async def test_set_version_none_during_pending_detection_still_raises_the_error() -> (
+    None
+):
+    """A version set and cleared again while the call waits leaves nothing to
+    fall back on, so the error of the ``system.info`` call propagates."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return _SYSTEM_INFO_ERROR
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            task = asyncio.ensure_future(state.get_container())
+            try:
+                async with asyncio.timeout(5):
+                    await server.request_seen["system.info"].wait()
+                state.set_version((26, 0))
+                state.set_version(None)
+            finally:
+                release.set()
+            with pytest.raises(TrueNASCallError):
+                await asyncio.wait_for(task, 5)
+
+    assert _version_gated_calls(server) == ["system.info"]
+    assert state._version is None
+
+
+async def test_failing_detection_call_still_raises_without_a_version() -> None:
+    """With nothing set meanwhile, an error of the ``system.info`` call
+    propagates as before, and no API query follows."""
+    async with _version_server(_SYSTEM_INFO_ERROR) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with pytest.raises(TrueNASCallError):
+                await state.get_container()
+
+    assert _version_gated_calls(server) == ["system.info"]
+    assert state._version is None
+
+
 async def test_set_version_none_during_pending_detection_keeps_the_answer() -> None:
     """Clearing the cache while the detection waits is a no-op: its answer is
     a fresh detection and is cached (documented on ``set_version()``)."""
