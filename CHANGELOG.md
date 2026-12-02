@@ -44,6 +44,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   lines stays as the caller gave it. A zone id may be any printable ASCII text except spaces and
   `[]#?@/:%` (`eth0`, `br-lan`, `eth0.100`, `a+b`); an empty one, or one with such a character or a
   non-ASCII one, raises `ValueError` in the constructor instead of failing later in `connect()`.
+  An empty host and a hostname or IPv4 address with a space or one of `[]#?@` (`nas.local?x`,
+  `user:key@evil.example`, `[fe80::1]%eth0`, `[::1]:8443`, also with a fullwidth look-alike such as
+  `＠`) raise `ValueError` too: they used to pass the constructor and then fail in `connect()` or,
+  with `@`, connect to another host. The message does not repeat the host, which may carry a key.
 - `TrueNASState` no longer writes server-supplied free text raw into its log, so a newline or
   control character in it can no longer start a forged log entry. These now show it as a
   `repr`: the reason in the WARNING that announces a failing endpoint (`Failed to update ...`,
@@ -125,6 +129,12 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   release is not reported. Other call errors, and a missing `directoryservices.status` once the
   config exists, are still raised. A real server answers an unknown method with JSON-RPC `-32601`
   and no `errname`, so the check accepts both.
+- The websocket close reason in the WARNING `TrueNAS websocket connection closed` is no longer
+  read through `ConnectionClosed.code` and `.reason`, which websockets has deprecated since 13.1
+  and which raised a `DeprecationWarning` (an error under `-W error`) on every close. The client
+  reads the received close frame (`ConnectionClosed.rcvd`) instead. The log text does not change:
+  `ABNORMAL_CLOSURE` when the connection ended without a close frame, a close code with a name by
+  that name, any other code by the reason the server gave, else the exception text.
 
 ## [1.9.0] - 2026-11-03
 

@@ -38,7 +38,8 @@ asyncio.run(main())
 `host` is a bare hostname or IP address, without scheme or path (`truenas.local`, `192.168.1.1`);
 an IPv6 literal (`fe80::1%eth0`) works with or without brackets. `TrueNASClient` raises `ValueError` for a host
 with a scheme or path, for one with a control character (a newline, a tab, ...), because the host
-appears in log lines, and for an IPv6 zone id that is empty or has a space, a non-ASCII character or one of `[]#?@/:%`.
+appears in log lines, for an empty host and for a hostname or IPv4 address with a space or one of `[]#?@` (it would name another host in the URL; `[::1]:8443` is one too: the port goes in `port`),
+and for an IPv6 zone id that is empty or has a space, a non-ASCII character or one of `[]#?@/:%`.
 
 `call()` is a generic RPC surface — pass any TrueNAS JSON-RPC method name and its `params`
 (list or dict). Long-running operations that return a job id (scrub, replication, dataset
