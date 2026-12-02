@@ -489,3 +489,29 @@ def _parse_version_tuple(version_str: Any) -> tuple[int, int]:
     if match := re.search(r"(\d{1,9})\.(\d{1,9})", clean_version):
         return int(match[1]), int(match[2])
     return (0, 0)
+
+
+def _normalize_version_tuple(version: Any) -> tuple[int, int] | None:
+    """Return ``version`` as a plain ``(major, minor)`` tuple, or ``None``.
+
+    Usable means two non-negative ``int`` (``bool`` excluded) other than
+    ``(0, 0)``, which is ``_parse_version_tuple()``'s own "unknown" value and
+    must never be cached as a real version. The length and the parts are read
+    with ``tuple``'s own methods and converted with ``int.__int__`` (the base
+    type's own conversion) before any comparison, so a ``tuple`` or ``int``
+    subclass with its own ``__len__``, ``__iter__``, ``__getitem__``,
+    ``__int__`` or comparison methods cannot make what was checked differ from
+    what is returned. The types are read with ``type()``, not ``isinstance()``:
+    an object that reports ``tuple`` or ``int`` as its ``__class__`` is no
+    ``tuple`` or ``int``, and the built-in methods would raise ``TypeError`` on it.
+    """
+    if not issubclass(type(version), tuple) or tuple.__len__(version) != 2:
+        return None
+    major, minor = tuple.__getitem__(version, 0), tuple.__getitem__(version, 1)
+    for part in (major, minor):
+        if not issubclass(type(part), int) or issubclass(type(part), bool):
+            return None
+    major, minor = int.__int__(major), int.__int__(minor)
+    if major < 0 or minor < 0 or (major, minor) == (0, 0):
+        return None
+    return major, minor
