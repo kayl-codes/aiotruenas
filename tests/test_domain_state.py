@@ -1832,6 +1832,28 @@ def test_set_version_rejects_an_invalid_version_in_disguise(
     assert state._version == (26, 0)
 
 
+class _BrokenRepr:
+    def __repr__(self) -> str:
+        raise RuntimeError("the repr of the rejected value must not escape")
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param(_BrokenRepr(), id="value"),
+        pytest.param((_BrokenRepr(), 0), id="part"),
+    ],
+)
+def test_set_version_rejects_a_value_whose_repr_raises(invalid: Any) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version((26, 0))
+
+    with pytest.raises(ValueError, match="version must be") as excinfo:
+        state.set_version(invalid)
+    assert "unrepresentable" in str(excinfo.value)
+    assert state._version == (26, 0)
+
+
 def _state_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == "aiotruenas.domain.state"]
 

@@ -25,7 +25,7 @@ from logging import getLogger
 from typing import Any, TypedDict, cast
 
 from .._errors import is_method_not_found
-from .._logtext import LazyRepr
+from .._logtext import LazyRepr, log_repr
 from ..client import TrueNASClient
 from ..exceptions import TrueNASCallError, TrueNASError
 from ._helpers import (
@@ -1646,7 +1646,7 @@ class TrueNASState:
         if normalized is None:
             raise ValueError(
                 "version must be a (major, minor) tuple of non-negative "
-                f"integers other than (0, 0) or None, got {version!r}"
+                f"integers other than (0, 0) or None, got {log_repr(version)}"
             )
         self._version = normalized
         self._note_fallback_outcome(
