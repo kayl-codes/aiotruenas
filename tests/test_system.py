@@ -1520,3 +1520,69 @@ async def test_skipped_interface_entries_log_is_cut_to_the_limit(
     prefix = "Skipped 1 'interface.query' entries without a usable id: "
     assert message.startswith(prefix)
     assert len(message) - len(prefix) == system_module._LOG_REPR_MAX
+
+
+class _ReplyStub:
+    """Answers every call with a fixed payload."""
+
+    def __init__(self, payload: Any) -> None:
+        self._payload = payload
+
+    async def call(self, method: str, params: list[Any] | None = None) -> Any:
+        return self._payload
+
+
+def _nested_object() -> dict[str, Any]:
+    return {"key": _nested_beyond_the_recursion_limit()}
+
+
+@pytest.mark.parametrize(
+    ("action", "method", "payload"),
+    [
+        pytest.param(
+            lambda s: s.get_system_id(),
+            "system.global.id",
+            _nested_beyond_the_recursion_limit(),
+            id="system-id",
+        ),
+        pytest.param(
+            lambda s: s.get_system_info(),
+            "system.info",
+            _nested_beyond_the_recursion_limit(),
+            id="system-info",
+        ),
+        pytest.param(
+            lambda s: s.get_network_interfaces(),
+            "interface.query",
+            _nested_object(),
+            id="interfaces",
+        ),
+    ],
+)
+async def test_malformed_reply_without_a_repr_still_raises_the_malformed_error(
+    action: Callable[[TrueNASSystem], Awaitable[Any]], method: str, payload: Any
+) -> None:
+    """The reply is server text: a value nested past the recursion limit must
+    not replace ``TrueNASMalformedResponseError`` with a RecursionError."""
+    system = TrueNASSystem(cast(TrueNASClient, _ReplyStub(payload)))
+    with pytest.raises(TrueNASMalformedResponseError, match=method) as excinfo:
+        await action(system)
+    assert "RecursionError>" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(_nested_object(), id="graph-not-a-list"),
+        pytest.param([_nested_beyond_the_recursion_limit()], id="item-not-an-object"),
+    ],
+)
+async def test_malformed_graph_without_a_repr_still_raises_the_malformed_error(
+    payload: Any,
+) -> None:
+    outcomes: dict[str, Any] = dict(_GRAPHS)
+    outcomes["cpu"] = payload
+    system = TrueNASSystem(cast(TrueNASClient, _StubClient(outcomes)))
+    with pytest.raises(TrueNASMalformedResponseError, match="graph 'cpu'") as excinfo:
+        await system.get_system_stats()
+    assert "RecursionError>" in str(excinfo.value)

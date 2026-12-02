@@ -37,6 +37,7 @@ from aiotruenas.client import (
     _FRAME_PADDING_CAP,
     _LOGIN_FRAME_HEAD,
     _LOGIN_FRAME_PLACEHOLDER,
+    _check_login_ex_result,
     _HideLoginFrames,
     _is_unaddressed_error,
     _secret_frame,
@@ -3057,3 +3058,64 @@ async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:
     (record,) = [r for r in caplog.records if "connection closed" in r.getMessage()]
     assert record.levelno == logging.WARNING
     assert record.getMessage().endswith(": 'ABNORMAL_CLOSURE'")
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        pytest.param("https://nas.local", id="scheme"),
+        pytest.param("nas.local/api", id="path"),
+        pytest.param("nas.local\nWARNING forged", id="newline"),
+        pytest.param("nas.local\r\n", id="carriage-return"),
+        pytest.param("nas\tlocal", id="tab"),
+        pytest.param("nas.local\x00", id="nul"),
+        pytest.param("nas.local\x1b[2K", id="escape"),
+        pytest.param("nas\u2028local", id="line-separator"),
+    ],
+)
+def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
+    """A control character in the host would start a forged log entry."""
+    with pytest.raises(ValueError, match="Invalid host value"):
+        TrueNASClient(host, API_KEY)
+
+
+@pytest.mark.parametrize("host", ["nas.local", "192.168.1.1", "::1", "nas-1.example"])
+def test_client_accepts_a_bare_hostname(host: str) -> None:
+    TrueNASClient(host, API_KEY)
+
+
+def test_login_redirect_without_a_repr_still_raises_the_connection_error() -> None:
+    """The redirect's ``urls`` is server text: a nested value must not turn the
+    intended error into a RecursionError."""
+    result = {
+        "response_type": "REDIRECT",
+        "urls": _nested_beyond_the_recursion_limit(),
+    }
+    with pytest.raises(TrueNASConnectionError, match="another controller") as excinfo:
+        _check_login_ex_result(result)
+    assert "<unrepresentable list: RecursionError>" in str(excinfo.value)
+
+
+async def test_job_id_without_a_repr_still_raises_the_malformed_error() -> None:
+    client = TrueNASClient("nas.local", API_KEY)
+    with pytest.raises(TrueNASMalformedResponseError, match="integer job id") as e:
+        await client._wait_for_job(_nested_beyond_the_recursion_limit())
+    assert "<unrepresentable list: RecursionError>" in str(e.value)
+
+
+async def test_subscription_id_without_a_repr_still_raises_the_malformed_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        async with make_client(server) as client:
+            await client.connect()
+
+            async def fake_call(method, params, **kwargs):
+                return _nested_beyond_the_recursion_limit(), client._ws
+
+            monkeypatch.setattr(client, "_call_on_connection", fake_call)
+            with pytest.raises(
+                TrueNASMalformedResponseError, match="non-string subscription id"
+            ) as excinfo:
+                await client.subscribe("app.stats")
+            assert "<unrepresentable list: RecursionError>" in str(excinfo.value)

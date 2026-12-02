@@ -22,7 +22,7 @@ from ._errors import (
     error_for_log,
     is_method_not_found,
 )
-from ._logtext import LazyRepr
+from ._logtext import LazyRepr, log_repr
 from .exceptions import (
     TrueNASAuthenticationError,
     TrueNASCallError,
@@ -237,7 +237,7 @@ def _check_login_ex_result(result: Any) -> None:
         # the client to the active one.
         raise TrueNASConnectionError(
             "TrueNAS redirected the login to another controller "
-            f"({result.get('urls')!r}); connect to the active controller"
+            f"({log_repr(result.get('urls'))}); connect to the active controller"
         )
     raise TrueNASMalformedResponseError(
         f"unexpected response_type {response_type!r} from {_LOGIN_EX!r}"
@@ -267,7 +267,9 @@ class TrueNASClient:
 
         ``host`` must be a bare hostname or IP address, without scheme or
         path (e.g. ``"truenas.local"``), to avoid building a malformed
-        WebSocket URL.
+        WebSocket URL. A host with a control character (a newline, a tab,
+        ...) raises ``ValueError`` too: the host appears in log lines, where
+        a newline would start a forged entry.
 
         ``username`` is the TrueNAS user that owns ``api_key``. With it, the
         login uses ``auth.login_ex`` (mechanism ``API_KEY_PLAIN``), which
@@ -279,6 +281,11 @@ class TrueNASClient:
             raise ValueError(
                 "Invalid host value. Expected a bare hostname or IP address "
                 'without scheme or path (for example, "truenas.local" or "192.168.1.1")'
+            )
+        if not host.isprintable():
+            raise ValueError(
+                "Invalid host value. Expected a bare hostname or IP address "
+                "without control characters"
             )
 
         self._host = host
@@ -1075,7 +1082,7 @@ class TrueNASClient:
     async def _wait_for_job(self, job_id: Any) -> Any:
         if not isinstance(job_id, int) or isinstance(job_id, bool):
             raise TrueNASMalformedResponseError(
-                f"job=True expected an integer job id, got {job_id!r}"
+                f"job=True expected an integer job id, got {log_repr(job_id)}"
             )
 
         missing_count = 0
@@ -1136,7 +1143,8 @@ class TrueNASClient:
             )
             if not isinstance(result, str):
                 raise TrueNASMalformedResponseError(
-                    f"core.subscribe returned non-string subscription id: {result!r}"
+                    "core.subscribe returned non-string subscription id: "
+                    f"{log_repr(result)}"
                 )
             if self._ws is not ws:
                 # The detach already ended the queue and untracked it.

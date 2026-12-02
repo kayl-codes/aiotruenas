@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import socket
 import ssl
+import sys
 
 import pytest
 from websockets.exceptions import InvalidStatus
@@ -165,3 +166,19 @@ def test_error_for_log_selects_the_reason(error: object, expected: str) -> None:
 def test_error_for_log_bounds_the_text() -> None:
     assert len(str(error_for_log({"message": "x" * 5000}))) == 500
     assert len(str(error_for_log(["y"] * 5000))) == 500
+
+
+def test_build_call_error_keeps_a_non_dict_error_that_has_no_str() -> None:
+    """A list nested past the recursion limit has no ``str()``; the error that
+    reports it must still be built, with a placeholder as its text."""
+    nested: list = []
+    for _ in range(sys.getrecursionlimit() * 100):
+        nested = [nested]
+    error = build_call_error(nested)
+    assert isinstance(error, TrueNASCallError)
+    assert str(error) == "<unrepresentable list: RecursionError>"
+
+
+@pytest.mark.parametrize("value", [None, 7, ["a", 1], 1.5, True])
+def test_build_call_error_reads_a_json_value_as_before(value: object) -> None:
+    assert str(build_call_error(value)) == str(value)

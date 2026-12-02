@@ -13,7 +13,7 @@ from typing import Any
 
 from websockets.exceptions import InvalidStatus
 
-from ._logtext import LazyRepr
+from ._logtext import LazyRepr, log_repr
 from .exceptions import (
     TrueNASCallError,
     TrueNASCertificateVerificationError,
@@ -155,7 +155,9 @@ def error_for_log(error: Any) -> LazyRepr:
 def build_call_error(error: Any) -> TrueNASCallError:
     """Build a `TrueNASCallError` from a JSON-RPC ``error`` object."""
     if not isinstance(error, dict):
-        return TrueNASCallError(str(error))
+        # Not str(): it raises for a value nested past the recursion limit. A
+        # JSON value reads the same either way, except a str, kept as it is.
+        return TrueNASCallError(error if isinstance(error, str) else log_repr(error))
 
     code = error.get("code")
     message = error.get("message")
