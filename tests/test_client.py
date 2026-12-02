@@ -3076,6 +3076,22 @@ async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:
         pytest.param("nas.local\x85", id="next-line"),
         pytest.param("nas.local\u202e", id="bidi-override"),
         pytest.param("nas.local\u200b", id="zero-width-space"),
+        pytest.param("::1\n", id="ipv6-newline"),
+        pytest.param("::1\t", id="ipv6-tab"),
+        pytest.param("fe80::1%eth0\nWARNING forged", id="ipv6-zone-newline"),
+        pytest.param("fe80::1%a]b", id="ipv6-zone-closing-bracket"),
+        pytest.param("fe80::1%a#b", id="ipv6-zone-fragment"),
+        pytest.param("fe80::1%a?b", id="ipv6-zone-query"),
+        pytest.param("fe80::1%a@b", id="ipv6-zone-userinfo"),
+        pytest.param("fe80::1%a b", id="ipv6-zone-space"),
+        pytest.param("fe80::1%éth0", id="ipv6-zone-non-ascii"),
+        pytest.param("fe80::1%a:b", id="ipv6-zone-colon"),
+        pytest.param("fe80::1%a[b", id="ipv6-zone-opening-bracket"),
+        pytest.param("fe80::1%", id="ipv6-zone-empty"),
+        pytest.param("fe80::1%a%b", id="ipv6-zone-second-percent"),
+        pytest.param("[fe80::1%]", id="bracketed-ipv6-zone-empty"),
+        pytest.param("[fe80::1%a#b]", id="bracketed-ipv6-zone-fragment"),
+        pytest.param("[fe80::1%a]b]", id="bracketed-ipv6-zone-closing-bracket"),
     ],
 )
 def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
@@ -3102,6 +3118,42 @@ def test_client_accepts_a_bare_hostname(host: str) -> None:
     # The accepted host must also make a URL websockets can parse (it raises
     # InvalidURI otherwise, as it does for an unbracketed IPv6 literal "::1").
     assert parse_uri(client._url).port == 443
+
+
+@pytest.mark.parametrize(
+    ("host", "bracketed"),
+    [
+        ("::1", "[::1]"),
+        ("fe80::1%eth0", "[fe80::1%eth0]"),
+        ("fe80::1%eth0.100", "[fe80::1%eth0.100]"),
+        ("fe80::1%br-lan", "[fe80::1%br-lan]"),
+        ("fe80::1%12", "[fe80::1%12]"),
+        ("fe80::1%a_b", "[fe80::1%a_b]"),
+        ("fe80::1%a~b", "[fe80::1%a~b]"),
+        ("2001:db8::10", "[2001:db8::10]"),
+        ("::ffff:192.0.2.1", "[::ffff:192.0.2.1]"),
+    ],
+)
+@pytest.mark.parametrize("port", [None, 8443])
+@pytest.mark.parametrize(("use_tls", "scheme"), [(True, "wss"), (False, "ws")])
+def test_client_brackets_an_ipv6_literal_in_the_url(
+    host: str, bracketed: str, port: int | None, use_tls: bool, scheme: str
+) -> None:
+    client = TrueNASClient(host, API_KEY, port=port, use_tls=use_tls)
+    suffix = "" if port is None else f":{port}"
+    assert client._url == f"{scheme}://{bracketed}{suffix}/api/current"
+    assert client._host == host  # log lines show the host as given
+    # websockets must take the URL, with the port it was given.
+    default_port = 443 if use_tls else 80
+    assert parse_uri(client._url).port == (default_port if port is None else port)
+
+
+@pytest.mark.parametrize(
+    "host", ["[::1]", "[fe80::1%eth0]", "nas:8443", "nas.local", "192.0.2.1"]
+)
+def test_client_leaves_a_bracketed_host_and_a_name_alone(host: str) -> None:
+    client = TrueNASClient(host, API_KEY)
+    assert client._url == f"wss://{host}/api/current"
 
 
 def test_login_redirect_without_a_repr_still_raises_the_connection_error() -> None:

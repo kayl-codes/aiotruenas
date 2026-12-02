@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
 import ssl
@@ -244,6 +245,44 @@ def _check_login_ex_result(result: Any) -> None:
     )
 
 
+#: Characters besides ASCII letters and digits that a zone id may have in the URL.
+_ZONE_ID_EXTRA_CHARS = "._~-"
+
+
+def _url_host(host: str) -> str:
+    """Return ``host`` as it goes into a URL: an IPv6 literal gets its brackets.
+
+    Only text that parses as an IPv6 address (a zone id such as ``%eth0``
+    included) is bracketed. A name with a colon in it (``"nas:8443"``) is left
+    alone, as is a host that already has its brackets.
+
+    The address is parsed without its zone id, which is checked here:
+    ``ipaddress`` takes any text as a zone id, but one with a character such as
+    ``]``, ``#``, ``?``, ``@`` or a space cannot sit inside the brackets of a
+    URL. An empty zone id (``"fe80::1%"``) is no use either. Such a host, with
+    or without brackets, raises ``ValueError`` instead of failing later in
+    :meth:`TrueNASClient.connect`. A zone id of ASCII letters, digits and
+    ``._~-`` (``eth0``, ``br-lan``, ``eth0.100``, ``12``) is accepted.
+    """
+    bracketed = host.startswith("[") and host.endswith("]")
+    address, has_zone, zone_id = (host[1:-1] if bracketed else host).partition("%")
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return host
+    if has_zone and not (
+        zone_id
+        and all(
+            c.isascii() and (c.isalnum() or c in _ZONE_ID_EXTRA_CHARS) for c in zone_id
+        )
+    ):
+        raise ValueError(
+            "Invalid host value. The zone id of an IPv6 address may only have "
+            f"ASCII letters, digits and '{_ZONE_ID_EXTRA_CHARS}', got {host!r}"
+        )
+    return host if bracketed else f"[{host}]"
+
+
 class TrueNASClient:
     """A connection to a single TrueNAS instance's JSON-RPC 2.0 WebSocket API."""
 
@@ -267,10 +306,13 @@ class TrueNASClient:
 
         ``host`` must be a bare hostname or IP address, without scheme or
         path (e.g. ``"truenas.local"``), to avoid building a malformed
-        WebSocket URL. An IPv6 literal goes in brackets (``"[::1]"``): the
-        host is put into the URL as it is. A host with a control character
-        (a newline, a tab, ...) raises ``ValueError`` too: the host appears
-        in log lines, where a newline would start a forged entry.
+        WebSocket URL. An IPv6 literal (``"::1"``, ``"fe80::1%eth0"``) may be
+        given with or without brackets; the client brackets it in the URL. A
+        zone id may only have ASCII letters, digits and ``._~-``, anything else
+        raises ``ValueError``. A host with a control character (a newline, a
+        tab, ...) raises
+        ``ValueError`` too: the host appears in log lines, where a newline
+        would start a forged entry.
 
         ``username`` is the TrueNAS user that owns ``api_key``. With it, the
         login uses ``auth.login_ex`` (mechanism ``API_KEY_PLAIN``), which
@@ -297,7 +339,8 @@ class TrueNASClient:
         self._query_timeout = query_timeout
 
         scheme = "wss" if use_tls else "ws"
-        netloc = host if port is None else f"{host}:{port}"
+        url_host = _url_host(host)
+        netloc = url_host if port is None else f"{url_host}:{port}"
         self._url = f"{scheme}://{netloc}/api/current"
 
         self._ssl_context: ssl.SSLContext | None = None
