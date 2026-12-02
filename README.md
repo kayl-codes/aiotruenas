@@ -97,9 +97,10 @@ above it is disabled, the client's logger drops its records too.
 At DEBUG, websockets logs every frame, but by default each text frame only with its first 48 and
 last 24 characters (`WEBSOCKETS_MAX_LOG_SIZE` changes these lengths, `0` shows all of it). A login
 request is never shown, whatever the size: it appears as `TEXT '<login request hidden>'`, also for
-a `call()` of a login method. Every other request and every reply is logged as websockets does it,
-so a password or token you pass to `call()`, or one the server returns, can appear in the DEBUG
-log.
+a `call()` of a login method. The filter goes by the text: any frame with `auth.login` in its first
+256 bytes is hidden, login request or not. Every other request and reply is logged as websockets
+does it, so a password or token you pass to `call()`, or one the server returns, can appear in the
+DEBUG log.
 
 Text that comes from the server (an error message, a payload, a disk name or an alert id) goes into
 the library's own log lines as a `repr`, so a newline or control character in it cannot start a
