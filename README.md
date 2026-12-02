@@ -79,6 +79,11 @@ an HA system) raises `TrueNASConnectionError`, and an unknown `response_type` ra
 `EINVAL` for a missing field) is not an authentication result: it raises `TrueNASCallError`, like
 any other call. A failed login is never treated as a success.
 
+During `connect()` only one request is in flight. A JSON-RPC error reply with `"id": null` (the
+server sends it when it cannot tell which request failed) therefore counts as the answer to that
+request and raises at once instead of ending as a timeout; the login treats it like any other error
+reply. Notifications and replies to other requests are still skipped.
+
 ### Logging
 
 The client does not log with the `websockets` default logger. Its connections log through
@@ -91,6 +96,11 @@ At DEBUG, websockets logs every frame, but each text frame only with its first 4
 characters (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`). A login request is never shown, whatever
 the size: it appears as `TEXT '<login request hidden>'`, also for a `call()` of a login method.
 Other requests show their parameters like websockets does.
+
+Text that comes from the server (an error message, a payload, a disk name or an alert id) goes into
+the library's own log lines as a `repr`, so a newline or control character in it cannot start a
+forged log entry: a string reads `'...'` and an error `TrueNASCallError('...')`. A value that cannot
+be turned into text shows as `<unrepresentable list: RecursionError>` and keeps its log record.
 
 ### Connection lifecycle
 
