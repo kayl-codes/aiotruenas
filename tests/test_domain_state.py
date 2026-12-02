@@ -1785,11 +1785,17 @@ class _LyingInt(int):
     __hash__ = int.__hash__
 
 
-class _LyingIndexTuple(tuple):
-    """A tuple whose indexing disagrees with its iteration."""
+class _LyingTuple(tuple):
+    """A tuple whose indexing, iteration and length disagree with its content."""
 
     def __getitem__(self, index: Any) -> Any:
         return 99
+
+    def __iter__(self) -> Any:
+        return iter((99, 99))
+
+    def __len__(self) -> int:
+        raise RuntimeError("the length of the subclass must not be asked")
 
 
 def test_set_version_stores_the_value_not_the_subclass_behaviour() -> None:
@@ -1800,9 +1806,9 @@ def test_set_version_stores_the_value_not_the_subclass_behaviour() -> None:
     assert [type(part) for part in state._version] == [int, int]
 
 
-def test_set_version_does_not_index_a_tuple_subclass() -> None:
+def test_set_version_reads_a_tuple_subclass_from_its_storage() -> None:
     state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
-    state.set_version(_LyingIndexTuple((26, 0)))
+    state.set_version(_LyingTuple((26, 0)))
 
     assert state._version == (26, 0)
 

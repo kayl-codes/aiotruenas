@@ -496,15 +496,16 @@ def _normalize_version_tuple(version: Any) -> tuple[int, int] | None:
 
     Usable means two non-negative ``int`` (``bool`` excluded) other than
     ``(0, 0)``, which is ``_parse_version_tuple()``'s own "unknown" value and
-    must never be cached as a real version. The parts are read once and
-    converted with ``int.__int__`` (the base type's own conversion) before any
-    comparison, so a ``tuple`` or ``int`` subclass with its own ``__getitem__``,
+    must never be cached as a real version. The length and the parts are read
+    with ``tuple``'s own methods and converted with ``int.__int__`` (the base
+    type's own conversion) before any comparison, so a ``tuple`` or ``int``
+    subclass with its own ``__len__``, ``__iter__``, ``__getitem__``,
     ``__int__`` or comparison methods cannot make what was checked differ from
     what is returned.
     """
-    if not isinstance(version, tuple) or len(version) != 2:
+    if not isinstance(version, tuple) or tuple.__len__(version) != 2:
         return None
-    major, minor = version
+    major, minor = tuple.__getitem__(version, 0), tuple.__getitem__(version, 1)
     for part in (major, minor):
         if not isinstance(part, int) or isinstance(part, bool):
             return None
