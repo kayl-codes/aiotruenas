@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import os
 import re
 import sys
@@ -240,11 +241,21 @@ def _split_host_port(value: str) -> tuple[str, int | None]:
 
     ``TrueNASClient`` takes the port as its own argument and rejects a host
     with brackets around an IPv6 address plus a port. A bare IPv6 address
-    (``::1``) has no port and is returned as it is.
+    (``::1``) has no port and is returned as it is, and so is a value with
+    brackets around anything but an IPv6 address (``[nas]:8443``), so that the
+    client turns it away. A zone id is passed on as it is (``[fe80::1%eth0]:8443``),
+    and so is a port that is not one to five ASCII digits; the client or the
+    connection rejects what is wrong with them.
     """
-    if match := re.fullmatch(r"\[([^\]]+)\]:(\d+)", value) or re.fullmatch(
-        r"([^:\[\]]+):(\d+)", value
-    ):
+    if match := re.fullmatch(r"\[([^\]]+)\]:([0-9]{1,5})", value):
+        try:
+            ipaddress.IPv6Address(match[1])
+        except ValueError:
+            # Brackets around anything else: leave the value to the client
+            # (_url_host), which rejects it.
+            return value, None
+        return match[1], int(match[2])
+    if match := re.fullmatch(r"([^:\[\]]+):([0-9]{1,5})", value):
         return match[1], int(match[2])
     return value, None
 
