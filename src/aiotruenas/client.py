@@ -302,7 +302,7 @@ def _url_host(host: str) -> str:
         raise ValueError(
             "Invalid host value. The zone id of an IPv6 address must not be empty "
             "and may only have printable ASCII characters other than spaces and "
-            f"'{_ZONE_ID_RESERVED_CHARS}', got {host!r}"
+            f"'{_ZONE_ID_RESERVED_CHARS}'"
         )
     return host if bracketed else f"[{host}]"
 

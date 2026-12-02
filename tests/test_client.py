@@ -3208,6 +3208,14 @@ def test_a_rejected_host_is_not_repeated_in_the_message() -> None:
     assert excinfo.value.__cause__ is None
 
 
+@pytest.mark.parametrize("host", ["fe80::1%secret-key@x", "[fe80::1%secret-key?x]"])
+def test_a_rejected_zone_id_is_not_repeated_in_the_message(host: str) -> None:
+    """The same holds for the zone-id check: the host stays out of the text."""
+    with pytest.raises(ValueError, match="Invalid host value") as excinfo:
+        TrueNASClient(host, API_KEY)
+    assert "secret-key" not in str(excinfo.value)
+
+
 @pytest.mark.parametrize("host", ["fe80::1%a/b", "fe80::1%ab", "[fe80::1%a/b]"])
 def test_url_host_rejects_a_zone_id_the_constructor_never_passes_on(host: str) -> None:
     """``__init__`` turns away ``/`` and DEL first, so only a direct call pins
