@@ -105,7 +105,8 @@ DEBUG log.
 Text that comes from the server (an error message, a payload, a disk name or an alert id) goes into
 the library's own log lines as a `repr`, so a newline or control character in it cannot start a
 forged log entry: a string reads `'...'` and an error `TrueNASCallError('...')`. A value that cannot
-be turned into text shows as `<unrepresentable list: RecursionError>` and keeps its log record.
+be turned into text shows as a placeholder naming its type and the error, for example
+`<unrepresentable list: RecursionError>`, and keeps its log record.
 Exception messages that quote a server value (a malformed job id, the `urls` of a `REDIRECT` login)
 read the same way. A JSON-RPC `error` that is not an object (a list, a number, ...) raises
 `TrueNASCallError` with the value as text; a string keeps its text. For an `error` object the text
