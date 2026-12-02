@@ -58,8 +58,9 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 - `TrueNASClient` now raises `ValueError` for a `host` that contains a control character (a
   newline, a tab, an escape, a line separator, ...), as it already does for a host with a scheme
   or a path. The host is written into several log lines, so a newline in it started a forged log
-  entry. Ordinary hostnames and IP addresses are not affected. This is hardening for a value the caller
-  supplies, not a reproduced bug.
+  entry. Ordinary hostnames and IP addresses are not affected; an IPv6 literal still goes in
+  brackets (`[::1]`), as before. This is hardening for a value the caller supplies, not a reproduced
+  bug.
 - Exception messages that quote a server value no longer build the quote with a bare `repr()`.
   A value nested past the recursion limit made `repr()` raise `RecursionError` before the
   intended exception existed, so the caller got a `RecursionError` instead of a

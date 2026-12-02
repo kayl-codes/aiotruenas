@@ -19,6 +19,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close, Frame, Opcode
 from websockets.protocol import State
+from websockets.uri import parse_uri
 
 from aiotruenas import (
     TrueNASAuthenticationError,
@@ -3089,8 +3090,8 @@ def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
         "nas.local",
         "nas.local.",
         "192.168.1.1",
-        "::1",
-        "fe80::1%eth0",
+        "[::1]",
+        "[fe80::1%eth0]",
         "nas-1.example",
         "b\u00fccher.example",
     ],
@@ -3098,6 +3099,9 @@ def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
 def test_client_accepts_a_bare_hostname(host: str) -> None:
     client = TrueNASClient(host, API_KEY)
     assert client._host == host
+    # The accepted host must also make a URL websockets can parse (it raises
+    # InvalidURI otherwise, as it does for an unbracketed IPv6 literal "::1").
+    assert parse_uri(client._url).port == 443
 
 
 def test_login_redirect_without_a_repr_still_raises_the_connection_error() -> None:

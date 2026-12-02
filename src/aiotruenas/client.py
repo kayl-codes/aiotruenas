@@ -267,9 +267,10 @@ class TrueNASClient:
 
         ``host`` must be a bare hostname or IP address, without scheme or
         path (e.g. ``"truenas.local"``), to avoid building a malformed
-        WebSocket URL. A host with a control character (a newline, a tab,
-        ...) raises ``ValueError`` too: the host appears in log lines, where
-        a newline would start a forged entry.
+        WebSocket URL. An IPv6 literal goes in brackets (``"[::1]"``): the
+        host is put into the URL as it is. A host with a control character
+        (a newline, a tab, ...) raises ``ValueError`` too: the host appears
+        in log lines, where a newline would start a forged entry.
 
         ``username`` is the TrueNAS user that owns ``api_key``. With it, the
         login uses ``auth.login_ex`` (mechanism ``API_KEY_PLAIN``), which
