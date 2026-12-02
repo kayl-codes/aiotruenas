@@ -53,7 +53,25 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   login while an exception is being built from it). A value
   that cannot be turned into text shows as `<unrepresentable list: RecursionError>` and keeps its
   log record, and a DEBUG line that is not emitted costs no traversal of the value. This is hardening, not a reproduced bug. Exception
-  texts (`TrueNASMalformedResponseError` messages) are not log arguments and stay as they are.
+  texts (`TrueNASMalformedResponseError` messages) are not log arguments; the next two entries
+  cover them.
+- `TrueNASClient` now raises `ValueError` for a `host` that contains a control character (a
+  newline, a tab, an escape, a line separator, ...), as it already does for a host with a scheme
+  or a path. The host is written into several log lines, so a newline in it started a forged log
+  entry. Ordinary hostnames and IP addresses are not affected; an IPv6 literal still goes in
+  brackets (`[::1]`), as before. This is hardening for a value the caller supplies, not a reproduced
+  bug.
+- Exception messages that quote a server value no longer build the quote with a bare `repr()`.
+  A value nested past the recursion limit made `repr()` raise `RecursionError` before the
+  intended exception existed, so the caller got a `RecursionError` instead of a
+  `TrueNASMalformedResponseError`. The messages of `get_system_id()`, `get_system_info()`,
+  `get_network_interfaces()`, the netdata graph checks, the `job=True` job id, the `core.subscribe`
+  subscription id and the `REDIRECT` login now show `<unrepresentable list: RecursionError>` in
+  that case, and read as before otherwise. A JSON-RPC `error` that is not an object (a list, a
+  number, ...), and an `error` object whose `message` or `data.reason` is not a string (this
+  includes a failed job's `error`), reach `TrueNASCallError` the same way instead of as the raw
+  value; a string keeps its text. This is hardening, not a reproduced bug: on Python 3.14.7 `json.loads` stops
+  parsing a reply nested about 16,900 levels deep, before `repr()` fails at about 20,600.
 - `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
   graph name as a logging argument instead of building it into the message template. A `%` in
   a name would have made the deferred formatting fail, so the record was dropped (with a

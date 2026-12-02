@@ -24,7 +24,7 @@ from logging import getLogger
 from types import MappingProxyType
 from typing import Any
 
-from ._logtext import LazyRepr
+from ._logtext import LazyRepr, log_repr
 from .client import TrueNASClient
 from .domain._helpers import _is_virtual_machine
 from .exceptions import (
@@ -303,10 +303,13 @@ def _graph_shape_error(graph: str, graph_data: object) -> str | None:
     yields ``None`` readings.
     """
     if not isinstance(graph_data, list):
-        return f"expected a list for graph '{graph}': {graph_data!r:.{_LOG_REPR_MAX}}"
+        return (
+            f"expected a list for graph '{graph}': "
+            f"{log_repr(graph_data):.{_LOG_REPR_MAX}}"
+        )
     for item in graph_data:
         if (problem := _item_shape_error(graph, item)) is not None:
-            return f"graph '{graph}' item {problem}: {item!r:.{_LOG_REPR_MAX}}"
+            return f"graph '{graph}' item {problem}: {log_repr(item):.{_LOG_REPR_MAX}}"
     return None
 
 
@@ -409,7 +412,9 @@ class TrueNASSystem:
         """
         raw = await self._client.call(_SYSTEM_ID_METHOD)
         if not isinstance(raw, str) or not (system_id := raw.strip()):
-            raise _malformed(_SYSTEM_ID_METHOD, f"expected a non-empty string: {raw!r}")
+            raise _malformed(
+                _SYSTEM_ID_METHOD, f"expected a non-empty string: {log_repr(raw)}"
+            )
         # Stripped, so the same installation always maps to one identifier.
         return system_id
 
@@ -418,7 +423,7 @@ class TrueNASSystem:
         raw = await self._client.call(_SYSTEM_INFO_METHOD)
         if not isinstance(raw, Mapping) or not raw:
             raise _malformed(
-                _SYSTEM_INFO_METHOD, f"expected a non-empty object: {raw!r}"
+                _SYSTEM_INFO_METHOD, f"expected a non-empty object: {log_repr(raw)}"
             )
         return _parse_system_info(raw)
 
@@ -430,7 +435,9 @@ class TrueNASSystem:
         """
         raw = await self._client.call(_INTERFACE_QUERY_METHOD)
         if not isinstance(raw, list):
-            raise _malformed(_INTERFACE_QUERY_METHOD, f"expected a list: {raw!r}")
+            raise _malformed(
+                _INTERFACE_QUERY_METHOD, f"expected a list: {log_repr(raw)}"
+            )
         interfaces: dict[str, NetworkInterface] = {}
         skipped: list[object] = []
         for entry in raw:

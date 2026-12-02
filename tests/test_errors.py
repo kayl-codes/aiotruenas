@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import socket
 import ssl
+import sys
 
 import pytest
 from websockets.exceptions import InvalidStatus
@@ -165,3 +166,42 @@ def test_error_for_log_selects_the_reason(error: object, expected: str) -> None:
 def test_error_for_log_bounds_the_text() -> None:
     assert len(str(error_for_log({"message": "x" * 5000}))) == 500
     assert len(str(error_for_log(["y"] * 5000))) == 500
+
+
+def test_build_call_error_keeps_a_non_dict_error_that_has_no_str() -> None:
+    """A list nested past the recursion limit has no ``str()``; the error that
+    reports it must still be built, with a placeholder as its text."""
+    nested: list = []
+    for _ in range(sys.getrecursionlimit() * 100):
+        nested = [nested]
+    error = build_call_error(nested)
+    assert isinstance(error, TrueNASCallError)
+    assert str(error) == "<unrepresentable list: RecursionError>"
+
+
+@pytest.mark.parametrize("value", [None, 7, ["a", 1], 1.5, True])
+def test_build_call_error_reads_a_json_value_as_before(value: object) -> None:
+    assert str(build_call_error(value)) == str(value)
+
+
+@pytest.mark.parametrize("field", ["message", "reason"])
+def test_build_call_error_keeps_a_non_string_message_or_reason_printable(
+    field: str,
+) -> None:
+    """A nested list as ``message`` or ``data.reason`` has no ``str()``; the
+    exception built from it must still print, with a placeholder as its text."""
+    nested: list = []
+    for _ in range(sys.getrecursionlimit() * 100):
+        nested = [nested]
+    if field == "message":
+        error: dict = {"code": -32001, "message": nested}
+    else:
+        error = {"code": -32001, "message": "m", "data": {"reason": nested}}
+    built = build_call_error(error)
+    assert str(built) == "<unrepresentable list: RecursionError>"
+    assert built.code == -32001
+
+
+def test_build_call_error_reads_a_non_string_message_as_text() -> None:
+    assert str(build_call_error({"message": 42})) == "42"
+    assert str(build_call_error({"message": "boom"})) == "boom"
