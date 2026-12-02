@@ -1832,6 +1832,34 @@ def test_set_version_rejects_an_invalid_version_in_disguise(
     assert state._version == (26, 0)
 
 
+def _spoofing(reported: type) -> Any:
+    """An object that reports ``reported`` as its ``__class__``."""
+
+    class Spoof:
+        @property
+        def __class__(self) -> Any:
+            return reported
+
+    return Spoof()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param(_spoofing(tuple), id="value"),
+        pytest.param((_spoofing(int), 0), id="first-part"),
+        pytest.param((26, _spoofing(int)), id="second-part"),
+    ],
+)
+def test_set_version_rejects_an_object_that_spoofs_its_class(invalid: Any) -> None:
+    state = TrueNASState(TrueNASClient("truenas.local", API_KEY))
+    state.set_version((26, 0))
+
+    with pytest.raises(ValueError, match="version must be"):
+        state.set_version(invalid)
+    assert state._version == (26, 0)
+
+
 class _BrokenRepr:
     def __repr__(self) -> str:
         raise RuntimeError("the repr of the rejected value must not escape")

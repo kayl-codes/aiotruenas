@@ -501,13 +501,15 @@ def _normalize_version_tuple(version: Any) -> tuple[int, int] | None:
     type's own conversion) before any comparison, so a ``tuple`` or ``int``
     subclass with its own ``__len__``, ``__iter__``, ``__getitem__``,
     ``__int__`` or comparison methods cannot make what was checked differ from
-    what is returned.
+    what is returned. The types are read with ``type()``, not ``isinstance()``:
+    an object that reports ``tuple`` or ``int`` as its ``__class__`` is no
+    ``tuple`` or ``int``, and the built-in methods would raise ``TypeError`` on it.
     """
-    if not isinstance(version, tuple) or tuple.__len__(version) != 2:
+    if not issubclass(type(version), tuple) or tuple.__len__(version) != 2:
         return None
     major, minor = tuple.__getitem__(version, 0), tuple.__getitem__(version, 1)
     for part in (major, minor):
-        if not isinstance(part, int) or isinstance(part, bool):
+        if not issubclass(type(part), int) or issubclass(type(part), bool):
             return None
     major, minor = int.__int__(major), int.__int__(minor)
     if major < 0 or minor < 0 or (major, minor) == (0, 0):
