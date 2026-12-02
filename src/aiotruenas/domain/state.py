@@ -641,6 +641,11 @@ class TrueNASState:
         # own system.info call, sparing _detect_version() a redundant one once
         # it has run.
         self._version: tuple[int, int] | None = None
+        # Counts the set_version() calls that supplied a version.
+        # get_systeminfo() compares it before and after its system.info call:
+        # a change means the caller set a newer version meanwhile, and the
+        # older answer must not overwrite it.
+        self._version_generation = 0
         # Cached netdata graph name reporting per-disk temperatures, used by
         # get_disk(); "" once discovery has run but found none, None until
         # discovery has run at all (see _disk_temps_from_netdata()).
@@ -1631,13 +1636,13 @@ class TrueNASState:
         lazy detection after a version was set meanwhile never overwrites it
         (see ``_detect_version()``), and an error of that call does not
         discard it either: it is logged at DEBUG and the version set
-        meanwhile is used. ``get_systeminfo()`` does overwrite: a fresh
-        server answer that carries a parseable version replaces a version set
-        while it was waiting (an answer without one leaves the cache as it
-        is, as it does without ``set_version()``). If the
-        cache is cleared while the detection is waiting, its answer is still
-        accepted and cached: it is a fresh detection, which is all ``None``
-        asks for.
+        meanwhile is used. ``get_systeminfo()`` likewise keeps a version set
+        while it was waiting: the older answer's version is not written (the
+        rest of the answer is applied as usual), even if the cache is cleared
+        again before it arrives. The lazy detection differs there: if the
+        cache was cleared again, it takes its answer. A cache that is only
+        cleared while either one is waiting still takes the answer: it is a
+        fresh detection, which is all ``None`` asks for.
         """
         if version is None:
             self._version = None
@@ -1649,6 +1654,7 @@ class TrueNASState:
                 f"integers other than (0, 0) or None, got {log_repr(version)}"
             )
         self._version = normalized
+        self._version_generation += 1
         self._note_fallback_outcome(
             _KEY_DETECT_VERSION, failed=False, recovered=_VERSION_DETECT_RECOVERED
         )
@@ -1658,7 +1664,8 @@ class TrueNASState:
         first use via ``system.info``.
 
         A successful detection is reused until :meth:`set_version` (replace
-        or clear) or ``get_systeminfo()`` (replace) changes it. A reconnect
+        or clear) or ``get_systeminfo()`` (replace, unless ``set_version()``
+        supplied a version while it waited) changes it. A reconnect
         of the client does not, as this ``TrueNASState`` outlives it, so
         after a TrueNAS upgrade the cache stays stale until one of those
         two refreshes it. A :class:`TrueNASError` of the ``system.info`` call
@@ -2709,6 +2716,30 @@ class TrueNASState:
                     uid,
                 )
 
+    def _apply_systeminfo_version(self, info: _SystemInfoMap, raw: Any) -> None:
+        """Cache the version of a ``system.info`` answer, or warn about its
+        absence while nothing is cached yet."""
+        version = _parse_version_tuple(info.get("version"))
+        if version != (0, 0):
+            self._version = version
+            self._note_fallback_outcome(
+                _KEY_DETECT_VERSION,
+                failed=False,
+                recovered=_VERSION_DETECT_RECOVERED,
+            )
+        elif self._version is None:
+            # Only warn while no version is cached yet -- an already-cached
+            # version (from a prior successful poll) stays valid and keeps
+            # gating get_container() correctly, so a later poll's bad
+            # 'version' field here is not actually the failure the warning
+            # text describes.
+            self._note_fallback_outcome(
+                _KEY_DETECT_VERSION,
+                failed=True,
+                warning=_VERSION_DETECT_WARNING,
+                reason=raw.get("version"),
+            )
+
     async def get_systeminfo(self) -> _SystemInfoMap:
         """Refresh and return system info (``system.info``).
 
@@ -2721,7 +2752,10 @@ class TrueNASState:
         skip the CPU-temperature graph -- no physical sensor to report on a
         VM) and the parsed ``(major, minor)`` version, sparing
         ``get_container()``'s own ``_detect_version()`` a redundant
-        ``system.info`` call once this has already run. A malformed
+        ``system.info`` call once this has already run. If :meth:`set_version`
+        supplied a version while the call waited, the version of the answer is
+        not cached (the rest of it is applied as usual, so ``"version"`` in the
+        returned dict is the answer's text until the next call). A malformed
         ``system.info`` response -- not a dict at all, or a structurally
         empty one (``{}``) -- warns on its failing transition regardless of
         whether a version is already cached -- not just before the first
@@ -2757,6 +2791,7 @@ class TrueNASState:
         better-normalized ``get_update()``/``get_smb()`` endpoints.
         """
         async with self._lock:
+            version_generation = self._version_generation
             raw = await self._client.call(_SYSTEM_INFO_METHOD)
             # A structurally empty dict ({}) is rejected alongside a
             # non-dict response: unlike the five id-keyed endpoints, "system_
@@ -2784,25 +2819,15 @@ class TrueNASState:
             )
             info = self._ds["system_info"]
 
-            version = _parse_version_tuple(info.get("version"))
-            if version != (0, 0):
-                self._version = version
-                self._note_fallback_outcome(
-                    _KEY_DETECT_VERSION,
-                    failed=False,
-                    recovered=_VERSION_DETECT_RECOVERED,
-                )
-            elif self._version is None:
-                # Only warn while no version is cached yet -- an already-cached
-                # version (from a prior successful poll) stays valid and keeps
-                # gating get_container() correctly, so a later poll's bad
-                # 'version' field here is not actually the failure the warning
-                # text describes.
-                self._note_fallback_outcome(
-                    _KEY_DETECT_VERSION,
-                    failed=True,
-                    warning=_VERSION_DETECT_WARNING,
-                    reason=raw.get("version"),
+            if self._version_generation == version_generation:
+                self._apply_systeminfo_version(info, raw)
+            else:
+                # set_version() supplied a version after this call was sent, so
+                # it stays, and a 'version' field that does not parse has
+                # nothing left to warn about either.
+                _LOGGER.debug(
+                    "Ignoring the 'system.info' version: set_version() supplied "
+                    "one while the call waited"
                 )
             self._apply_virtual_detection(raw)
 

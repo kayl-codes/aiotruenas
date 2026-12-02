@@ -2080,6 +2080,188 @@ async def test_set_version_none_during_pending_detection_keeps_the_answer() -> N
     assert state._version == (25, 10)
 
 
+_PENDING_SYSTEM_INFO = {
+    "version": "TrueNAS-25.10.0",
+    "hostname": "truenas",
+    "system_manufacturer": "iXsystems",
+    "system_product": "TrueNAS Mini",
+}
+
+
+_REJECTED = (0, 0)  # set_version() raises ValueError for it
+
+
+async def _get_systeminfo_with(
+    answer: Any,
+    *actions: tuple[int, int] | None,
+    before: tuple[int, int] | None = None,
+) -> tuple[TrueNASState, dict[str, Any]]:
+    """Run ``get_systeminfo()`` while it waits for ``system.info``, calling
+    ``set_version()`` with each of ``actions`` meanwhile (``before``, if
+    given, is set first, ahead of the call)."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return answer
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            if before is not None:
+                state.set_version(before)
+            task = asyncio.ensure_future(state.get_systeminfo())
+            try:
+                await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+                for version in actions:
+                    if version == _REJECTED:
+                        with pytest.raises(ValueError):
+                            state.set_version(version)
+                    else:
+                        state.set_version(version)
+            finally:
+                release.set()
+            result = await asyncio.wait_for(task, 5)
+    return state, result
+
+
+async def test_set_version_during_pending_get_systeminfo_wins_over_the_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``set_version()`` runs while ``get_systeminfo()`` waits for
+    ``system.info``: the older answer must not overwrite the version, but
+    the rest of it is applied."""
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state, result = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, (26, 0))
+
+    assert state._version == (26, 0)
+    assert result["hostname"] == "truenas"
+    assert not state._fallback_failing.get("detect_version")
+    assert not [r for r in _state_records(caplog) if r.levelno >= logging.WARNING]
+    assert any(
+        "Ignoring the 'system.info' version" in r.getMessage()
+        for r in _state_records(caplog)
+        if r.levelno == logging.DEBUG
+    )
+
+
+async def test_get_systeminfo_replaces_a_version_set_before_the_call() -> None:
+    """Only a version set *while* the call waits is protected: one set
+    earlier is an older fact than the answer that follows it."""
+    async with _version_server(_PENDING_SYSTEM_INFO) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            state.set_version((26, 0))
+            await state.get_systeminfo()
+
+    assert state._version == (25, 10)
+
+
+async def test_set_version_none_during_pending_get_systeminfo_keeps_the_answer() -> (
+    None
+):
+    """Clearing the cache while the call waits asks for a fresh detection,
+    and the answer is one (like the lazy detection, documented on
+    ``set_version()``)."""
+    state, _ = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, None, before=(26, 0))
+
+    assert state._version == (25, 10)
+
+
+async def test_set_version_then_none_during_pending_get_systeminfo_stays_cleared() -> (
+    None
+):
+    """A version set and cleared again while the call waits still counts as
+    a newer word than the answer: the cache stays cleared and the next
+    ``get_container()`` detects the version on its own."""
+    state, result = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, (26, 0), None)
+
+    assert state._version is None
+    assert result["hostname"] == "truenas"
+
+
+async def test_set_version_then_none_during_pending_get_systeminfo_does_not_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The skipped answer's unparsable ``version`` has nothing left to warn
+    about: the caller cleared the cache, and the next detection reports
+    on its own."""
+    answer = {**_PENDING_SYSTEM_INFO, "version": "unparsable"}
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state, result = await _get_systeminfo_with(answer, (26, 0), None)
+
+    assert state._version is None
+    assert result["hostname"] == "truenas"
+    assert not state._fallback_failing.get("detect_version")
+    assert not [r for r in _state_records(caplog) if r.levelno >= logging.WARNING]
+
+
+async def test_rejected_set_version_during_pending_get_systeminfo_keeps_answer() -> (
+    None
+):
+    """A value ``set_version()`` rejects supplies no version, so it must not
+    make the pending answer skip its own."""
+    state, _ = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, _REJECTED)
+
+    assert state._version == (25, 10)
+
+
+async def test_last_set_version_during_pending_get_systeminfo_wins() -> None:
+    state, _ = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, (26, 0), (26, 1))
+
+    assert state._version == (26, 1)
+
+
+async def test_set_version_during_pending_get_systeminfo_after_an_earlier_one() -> None:
+    """The counter keeps counting: a version set while the call waits is
+    detected even if one was set before the call as well."""
+    state, _ = await _get_systeminfo_with(_PENDING_SYSTEM_INFO, (26, 1), before=(26, 0))
+
+    assert state._version == (26, 1)
+
+
+async def test_none_during_pending_get_systeminfo_still_warns_on_unparsable_version(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A plain clear leaves the answer's version in play, so an unparsable
+    one is reported as the failed detection it is."""
+    answer = {**_PENDING_SYSTEM_INFO, "version": "unparsable"}
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+        state, _ = await _get_systeminfo_with(answer, None, before=(26, 0))
+
+    assert state._version is None
+    assert state._fallback_failing.get("detect_version")
+    assert [r for r in _state_records(caplog) if r.levelno == logging.WARNING]
+
+
+async def test_get_systeminfo_waiting_for_the_lock_reads_the_version_after_it() -> None:
+    """A version set while another ``get_systeminfo()`` holds the lock is
+    older than the request of the call that waits for it, so that call's
+    answer replaces it."""
+    release = asyncio.Event()
+
+    async def system_info(params: list) -> Any:
+        await release.wait()
+        return _PENDING_SYSTEM_INFO
+
+    async with _version_server(system_info) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            first = asyncio.ensure_future(state.get_systeminfo())
+            second = asyncio.ensure_future(state.get_systeminfo())
+            try:
+                await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+                state.set_version((26, 0))
+            finally:
+                release.set()
+            await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+    assert state._version == (25, 10)
+
+
 async def test_get_app_derives_running_and_catalog_update_available() -> None:
     raw_apps = [
         {
