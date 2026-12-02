@@ -1631,8 +1631,10 @@ class TrueNASState:
         lazy detection after a version was set meanwhile never overwrites it
         (see ``_detect_version()``), and an error of that call does not
         discard it either: it is logged at DEBUG and the version set
-        meanwhile is used. ``get_systeminfo()`` does overwrite: its fresh
-        server answer replaces a version set while it was waiting. If the
+        meanwhile is used. ``get_systeminfo()`` does overwrite: a fresh
+        server answer that carries a parseable version replaces a version set
+        while it was waiting (an answer without one leaves the cache as it
+        is, as it does without ``set_version()``). If the
         cache is cleared while the detection is waiting, its answer is still
         accepted and cached: it is a fresh detection, which is all ``None``
         asks for.

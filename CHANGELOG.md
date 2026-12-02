@@ -20,7 +20,9 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   cache as it was, for anything but a `(major, minor)` tuple of non-negative `int` other than
   `(0, 0)`. A valid version also resolves a pending version-detection warning. The `system.info`
   answer of a lazy version detection that was already waiting never overwrites a version set
-  meanwhile, and an error of that call (logged at DEBUG) does not fail `get_container()` then; `get_systeminfo()` still replaces it with the fresh server answer.
+  meanwhile, and an error of that call (logged at DEBUG) does not fail `get_container()` then.
+  `get_systeminfo()` still replaces it with the version of its fresh server answer, if that
+  answer carries a parseable one.
 
 ### Changed
 
