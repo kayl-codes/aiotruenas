@@ -5,6 +5,8 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-02
+
 ### Added
 
 - `TrueNASClient(..., username=...)` and the read-only `TrueNASClient.username` property
@@ -92,7 +94,8 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   that case, and read as before otherwise. A JSON-RPC `error` that is not an object (a list, a
   number, ...), and an `error` object whose `message` or `data.reason` is not a string (this
   includes a failed job's `error`), reach `TrueNASCallError` the same way instead of as the raw
-  value; a string keeps its text. This is hardening, not a reproduced bug: on Python 3.14.7 `json.loads` stops
+  value; a string keeps its text, and an empty or zero `error` still counts as no error. This is
+  hardening, not a reproduced bug: on Python 3.14.7 `json.loads` stops
   parsing a reply nested about 16,900 levels deep, before `repr()` fails at about 20,600.
 - `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
   graph name as a logging argument instead of building it into the message template. A `%` in
@@ -100,9 +103,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   logging-error traceback on stderr). Today the names are fixed constants without a `%`, so this
   is hardening and no log text changes. The same goes for the RPC method name in the "Malformed
   ... response" line of the list endpoints.
-- The API key no longer appears in websockets' DEBUG frame log. That log shows the first 48 and
-  the last 24 characters of each text frame (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), which
-  exposed the last characters of the key on the `auth.login_with_api_key` frame. The client's
+- The API key no longer appears in websockets' DEBUG frame log. That log shows, by default, the
+  first 48 and the last 24 characters of each text frame (all of it with
+  `WEBSOCKETS_MAX_LOG_SIZE=0`), which exposed the last characters of the key on the
+  `auth.login_with_api_key` frame. The client's
   connections now log through the logger `websockets.client.aiotruenas`, a child of
   `websockets.client`: level and handlers set on `websockets` or `websockets.client` still apply,
   but a logging filter on `websockets.client` or a match on that logger's name no longer sees

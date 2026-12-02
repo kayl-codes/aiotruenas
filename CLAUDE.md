@@ -69,8 +69,9 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   `auth.login_with_api_key` (`[api_key]`, removal planned for TrueNAS 27/28), then `auth.me` to
   learn the owner (`TrueNASClient.username`), so later reconnects use `auth.login_ex`; `ENOMETHOD`
   on the legacy login raises `TrueNASAuthenticationError` asking for the username. Never log a
-  login payload, it carries the key. websockets' DEBUG frame log shows each frame's first 48 and
-  last 24 characters (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), so two layers keep the key out:
+  login payload, it carries the key. websockets' DEBUG frame log shows each text frame's first 48
+  and last 24 characters by default (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), so two layers
+  keep the key out:
   the client's connections log through `websockets.client.aiotruenas` (a child of
   `websockets.client`, created on the first connect), whose `_HideLoginFrames`
   filter replaces any logged `auth.login*` frame by a placeholder, for every log size; and both
@@ -78,6 +79,27 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   side: TrueNAS closes an anonymous connection that sends more than 8 kB). Full SCRAM-SHA-512 /
   channel binding auth is explicitly **out of scope** for this step — a possible later addition, not required
   for TrueNAS 25.04+.
+- **Version cache** (`TrueNASState`): `get_systeminfo()` and the lazy detection in `get_container()`
+  fill the TrueNAS version, which picks the container query API; `state.set_version((major, minor))`
+  sets it from outside and `None` clears it. Both paths await `system.info`, and neither may
+  overwrite a version that was set while it waited. `set_version()` bumps `_version_generation` for
+  every valid version it takes (not for `None`); `get_systeminfo()` compares the counter after its
+  await and skips only the answer's version, and the lazy detection checks whether the cache is
+  still empty (a version set meanwhile wins, and then a failing `system.info` call is only logged
+  at DEBUG). On purpose, a cache that is only cleared while they wait still takes the answer, and
+  so does the lazy detection after a set and a clear (see the `set_version()` docstring). Keep these
+  rules when touching either path.
+- **Server and caller text**: text from the server goes into log lines only as a repr
+  (`LazyRepr(value)` with `%s`; a plain `str` may use `%r`), and exception messages that quote a
+  server value use `log_repr(value)` (both in `_logtext.py`). For a JSON-RPC `error`,
+  `error_for_log()` and `build_call_error()` in `_errors.py` do this; `build_call_error()` keeps a
+  string it uses as the exception's text (the `error` itself, else the first non-empty one of
+  `data.reason` and `message`) unquoted. `str()` of a `websockets` `ConnectionClosed`, which
+  `TrueNASConnectionClosedError` takes over, carries the server's close reason unquoted too.
+  `TrueNASClient.__init__` rejects an empty host and a host with a scheme, a path or a control
+  character; `_url_host()` brackets an IPv6 literal and checks its zone id, and rejects a space or
+  one of `[]#?@` in any other host. The rules for log lines, with their reasons, are in
+  [.github/review-checklist.md](.github/review-checklist.md).
 
 ## Non-goals (see PROMPT.md for full rationale)
 

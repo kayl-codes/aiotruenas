@@ -80,6 +80,41 @@ an HA system) raises `TrueNASConnectionError`, and an unknown `response_type` ra
 `EINVAL` for a missing field) is not an authentication result: it raises `TrueNASCallError`, like
 any other call. A failed login is never treated as a success.
 
+During `connect()` only one request is in flight. A JSON-RPC error reply with `"id": null` (the
+server sends it when it cannot tell which request failed) therefore counts as the answer to that
+request instead of ending as a timeout, and is treated like any other error reply to it: a failed
+login raises at once, while an error for `auth.me` or `core.set_options` after the login is only
+logged and `connect()` goes on. Notifications and replies to other requests are still skipped.
+
+### Logging
+
+The client does not log with the `websockets` default logger. Its connections log through
+`websockets.client.aiotruenas`, a child of `websockets.client`, so level and handlers you set on
+`websockets` or `websockets.client` still apply. A logging filter on `websockets.client`, or a
+match on the logger's name, no longer sees these records. While `websockets.client` or a logger
+above it is disabled, the client's logger drops its records too.
+
+At DEBUG, websockets logs every frame, but by default each text frame only with its first 48 and
+last 24 characters (`WEBSOCKETS_MAX_LOG_SIZE` changes these lengths, `0` shows all of it). A login
+request is never shown, whatever the size: it appears as `TEXT '<login request hidden>'`, also for
+a `call()` of a login method. The filter goes by the text: any frame with `auth.login` in its first
+256 bytes is hidden, login request or not. Every other request and reply is logged as websockets
+does it, so a password or token you pass to `call()`, or one the server returns, can appear in the
+DEBUG log.
+
+Text that comes from the server (an error message, a payload, a disk name or an alert id) goes into
+the library's own log lines as a `repr`, so a newline or control character in it cannot start a
+forged log entry: a string reads `'...'` and an error `TrueNASCallError('...')`. A value that cannot
+be turned into text shows as a placeholder naming its type and the error, for example
+`<unrepresentable list: RecursionError>`, and keeps its log record.
+Exception messages that quote a server value (a malformed job id, the `urls` of a `REDIRECT` login)
+read the same way. A JSON-RPC `error` that is not an object (a list, a number, ...) raises
+`TrueNASCallError` with the value as text; a string keeps its text. For an `error` object the text
+is the first non-empty one of `data.reason` and `message` (a default text without either), and a
+string stays as it is. An empty or zero `error` (`null`, `0`, `""`, `[]`, `{}`) counts as no error.
+Such a string kept as it is is not quoted, and neither is the server's close reason, which the text
+of a `TrueNASConnectionClosedError` can carry.
+
 ### Connection lifecycle
 
 - `close()` ends the connection at once: pending calls fail with `TrueNASConnectionClosedError`
