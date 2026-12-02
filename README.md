@@ -125,8 +125,9 @@ history.
 TrueNAS version, which `TrueNASState` caches. The cache survives reconnects of the client, so after
 a TrueNAS upgrade it stays stale until `get_systeminfo()` runs again or `set_version()` replaces it.
 A caller that does not call `get_systeminfo()` can update it with `state.set_version((26, 0))`;
-`state.set_version(None)` clears it, so the next `get_container()` detects the version again. Apart
-from `None`, anything but a
+`state.set_version(None)` clears it, so the next `get_container()` detects the version again, unless
+a `get_systeminfo()` call that was already waiting for `system.info` answers first: its version is
+cached then. Apart from `None`, anything but a
 `(major, minor)` tuple of non-negative `int` (`bool` excluded) other than `(0, 0)` raises
 `ValueError` and leaves the cache as it was. A version set while `get_systeminfo()` waits for
 `system.info` takes precedence over that older answer: the call applies the rest of the answer but
