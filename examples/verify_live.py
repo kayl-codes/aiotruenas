@@ -263,13 +263,14 @@ def _split_host_port(value: str) -> tuple[str, int | None]:
 async def _run(
     host: str, api_key: str, *, verify_ssl: bool, username: str | None
 ) -> None:
+    endpoint = host
     host, port = _split_host_port(host)
     async with TrueNASClient(
         host, api_key, verify_ssl=verify_ssl, username=username, port=port
     ) as client:
         login = "auth.login_ex" if username else "auth.login_with_api_key"
         print(
-            f"connected and logged in to {host!r} via {login} "
+            f"connected and logged in to {endpoint!r} via {login} "
             f"(verify_ssl={verify_ssl}, key owner={client.username!r})"
         )
         failed = []
