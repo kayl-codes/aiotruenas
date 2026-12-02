@@ -107,9 +107,11 @@ forged log entry: a string reads `'...'` and an error `TrueNASCallError('...')`.
 be turned into text shows as `<unrepresentable list: RecursionError>` and keeps its log record.
 Exception messages that quote a server value (a malformed job id, the `urls` of a `REDIRECT` login)
 read the same way. A JSON-RPC `error` that is not an object (a list, a number, ...) raises
-`TrueNASCallError` with the value as text; a string keeps its text, as does a string `message` or
-`data.reason` of an `error` object. An empty or zero `error` (`null`, `0`, `""`, `[]`, `{}`) counts
-as no error.
+`TrueNASCallError` with the value as text; a string keeps its text. For an `error` object the text
+is the first non-empty one of `data.reason` and `message` (a default text without either), and a
+string stays as it is. An empty or zero `error` (`null`, `0`, `""`, `[]`, `{}`) counts as no error.
+Such a string kept as it is is not quoted, and neither is the server's close reason, which the text
+of a `TrueNASConnectionClosedError` can carry.
 
 ### Connection lifecycle
 

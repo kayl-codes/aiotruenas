@@ -86,12 +86,16 @@ pytest                  # unit tests against a fake websockets server (tests/fak
   every valid version it takes (not for `None`); `get_systeminfo()` compares the counter after its
   await and skips only the answer's version, and the lazy detection checks whether the cache is
   still empty (a version set meanwhile wins, and then a failing `system.info` call is only logged
-  at DEBUG). Keep that rule when touching either path.
+  at DEBUG). On purpose, a cache that is only cleared while they wait still takes the answer, and
+  so does the lazy detection after a set and a clear (see the `set_version()` docstring). Keep these
+  rules when touching either path.
 - **Server and caller text**: text from the server goes into log lines only as a repr
   (`LazyRepr(value)` with `%s`; a plain `str` may use `%r`), and exception messages that quote a
   server value use `log_repr(value)` (both in `_logtext.py`). For a JSON-RPC `error`,
   `error_for_log()` and `build_call_error()` in `_errors.py` do this; `build_call_error()` keeps a
-  string `error`, `message` or `data.reason` as the exception's text.
+  string it uses as the exception's text (the `error` itself, else the first non-empty one of
+  `data.reason` and `message`) unquoted. `str()` of a `websockets` `ConnectionClosed`, which
+  `TrueNASConnectionClosedError` takes over, carries the server's close reason unquoted too.
   `TrueNASClient.__init__` rejects an empty host and a host with a scheme, a path or a control
   character; `_url_host()` brackets an IPv6 literal and checks its zone id, and rejects a space or
   one of `[]#?@` in any other host. The rules for log lines, with their reasons, are in
