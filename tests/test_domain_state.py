@@ -1854,8 +1854,7 @@ async def test_set_version_during_pending_detection_wins_over_the_answer(
             with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
                 task = asyncio.ensure_future(state.get_container())
                 try:
-                    async with asyncio.timeout(5):
-                        await server.request_seen["system.info"].wait()
+                    await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
                     state.set_version((26, 0))
                 finally:
                     release.set()
@@ -1889,8 +1888,7 @@ async def test_set_version_during_pending_detection_survives_a_failing_call(
             with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
                 task = asyncio.ensure_future(state.get_container())
                 try:
-                    async with asyncio.timeout(5):
-                        await server.request_seen["system.info"].wait()
+                    await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
                     state.set_version((26, 0))
                 finally:
                     release.set()
@@ -1922,8 +1920,7 @@ async def test_set_version_none_during_pending_detection_still_raises_the_error(
             state = TrueNASState(client)
             task = asyncio.ensure_future(state.get_container())
             try:
-                async with asyncio.timeout(5):
-                    await server.request_seen["system.info"].wait()
+                await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
                 state.set_version((26, 0))
                 state.set_version(None)
             finally:
@@ -1964,8 +1961,7 @@ async def test_set_version_none_during_pending_detection_keeps_the_answer() -> N
             state = TrueNASState(client)
             task = asyncio.ensure_future(state.get_container())
             try:
-                async with asyncio.timeout(5):
-                    await server.request_seen["system.info"].wait()
+                await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
                 state.set_version(None)
             finally:
                 release.set()
