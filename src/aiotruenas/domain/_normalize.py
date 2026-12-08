@@ -38,6 +38,9 @@ _BOOL_FALSE_VALUES = {"off", "no", "down", "false", "0"}
 # Actions supported by fill_vals_proc.
 _SUPPORTED_VALS_PROC_ACTIONS = {"combine"}
 
+# Length from_entry cuts text to, unless the caller or the value spec says otherwise.
+_MAX_TEXT_LEN = 255
+
 
 # ---------------------------
 #   ApiValueSpec
@@ -52,6 +55,7 @@ class ApiValueSpec(TypedDict, total=False):
     default_val: str
     reverse: bool
     convert: str
+    max_len: int | None
 
 
 # ---------------------------
@@ -105,7 +109,7 @@ def from_entry(
     entry: dict[str, Any] | None,
     param: str,
     default: Any = "",
-    max_len: int | None = 255,
+    max_len: int | None = _MAX_TEXT_LEN,
     round_digits: int | None = None,
 ) -> Any:
     """Validate and return value from an API dict."""
@@ -517,7 +521,12 @@ def _set_val(
             entry, source, default=_bool_default(val), reverse=val.get("reverse", False)
         )
     else:
-        target[name] = from_entry(entry, source, default=_str_default(val))
+        target[name] = from_entry(
+            entry,
+            source,
+            default=_str_default(val),
+            max_len=val.get("max_len", _MAX_TEXT_LEN),
+        )
 
     if val.get("convert") == "utc_from_timestamp":
         _convert_timestamp(target, name)
