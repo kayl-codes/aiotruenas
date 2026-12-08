@@ -972,6 +972,38 @@ async def test_late_reply_after_a_kept_connection_timeout_is_discarded(
     assert all("\n" not in m for m in own)
 
 
+async def test_null_id_error_after_login_is_logged_and_fails_no_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        drop_response_for={"system.info"},
+        responses={"system.version": "25.10"},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            pending = asyncio.create_task(client.call("system.info"))
+            await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+            error = {"code": -32600, "message": "Invalid\nRequest"}
+            # Only the second frame is an error reply; the first has a method.
+            for extra in ({"method": "x"}, {}):
+                frame = {"jsonrpc": "2.0", "id": None, "error": error, **extra}
+                await server._connection.send(json.dumps(frame))
+
+            # Messages are routed in order: this reply comes after both frames.
+            assert await client.call("system.version") == "25.10"
+            assert not pending.done()
+            assert client.connected
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+    logged = [r for r in caplog.records if "null id" in r.getMessage()]
+    assert [r.levelno for r in logged] == [logging.WARNING]
+    # The server's text is quoted: its newline cannot start a log entry.
+    assert r"Invalid\nRequest" in logged[0].getMessage()
+    assert "\n" not in logged[0].getMessage()
+
+
 @pytest.mark.parametrize("close_on_timeout", [True, False])
 async def test_job_polls_follow_close_on_timeout(close_on_timeout: bool) -> None:
     async with FakeTrueNASServer(
