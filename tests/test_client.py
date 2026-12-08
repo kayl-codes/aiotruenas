@@ -983,13 +983,18 @@ async def test_job_polls_follow_close_on_timeout(close_on_timeout: bool) -> None
             await client.connect()
             # Only the polls run on the short default; the job call has its own.
             client._query_timeout = 0.2
-            with pytest.raises(TrueNASCallTimeoutError, match="core.get_jobs"):
+            with pytest.raises(TrueNASCallTimeoutError) as excinfo:
                 await client.call(
                     "pool.scrub.scrub",
                     timeout=5,
                     job=True,
                     close_on_timeout=close_on_timeout,
                 )
+            assert str(excinfo.value) == (
+                "polling job 7 failed: "
+                "timed out while waiting for response to 'core.get_jobs'"
+            )
+            assert isinstance(excinfo.value.__cause__, TimeoutError)
             assert client.connected is not close_on_timeout
 
 
@@ -1197,8 +1202,10 @@ async def test_job_polling_raises_on_failed_job(monkeypatch) -> None:
     ) as server:
         async with make_client(server) as client:
             await client.connect()
-            with pytest.raises(TrueNASCallError, match="replication failed"):
+            with pytest.raises(TrueNASCallError) as excinfo:
                 await client.call("replication.run", [1], job=True)
+            # The job's own error is not a failed poll: no prefix.
+            assert str(excinfo.value) == "replication failed"
 
 
 # --- Table-driven round-trip coverage for the RPC method catalog ----------
@@ -2194,8 +2201,72 @@ async def test_job_polling_gives_up_on_job_that_never_appears(monkeypatch) -> No
     ) as server:
         async with make_client(server) as client:
             await client.connect()
-            with pytest.raises(TrueNASMalformedResponseError):
+            with pytest.raises(TrueNASMalformedResponseError) as excinfo:
                 await client.call("pool.scrub.scrub", ["tank", "START"], job=True)
+            assert str(excinfo.value).startswith("job 999 did not appear")
+
+
+async def test_job_poll_error_reply_names_the_job_and_keeps_its_fields() -> None:
+    error = {
+        "code": -32001,
+        "message": "Method call error",
+        "data": {"errname": "EFAULT", "reason": "jobs unavailable"},
+    }
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"pool.scrub.scrub": 7, "core.get_jobs": {"error": error}},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            with pytest.raises(TrueNASCallError) as excinfo:
+                await client.call("pool.scrub.scrub", job=True)
+    assert str(excinfo.value) == "polling job 7 failed: jobs unavailable"
+    assert excinfo.value.code == -32001
+    assert excinfo.value.errname == "EFAULT"
+    assert excinfo.value.reason == "jobs unavailable"
+
+
+async def test_connection_lost_during_a_job_poll_names_the_job() -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"pool.scrub.scrub": 7},
+        close_on_method={"core.get_jobs"},
+        drop_response_for={"system.info"},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            other = asyncio.create_task(client.call("system.info"))
+            await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+            with pytest.raises(TrueNASConnectionClosedError) as excinfo:
+                await client.call("pool.scrub.scrub", job=True)
+            with pytest.raises(TrueNASConnectionClosedError) as other_info:
+                await other
+    assert str(excinfo.value).startswith("polling job 7 failed: ")
+    assert excinfo.value.phase == "disconnect"
+    # The same lost connection fails the other call without the job's name.
+    assert "polling job" not in str(other_info.value)
+
+
+async def test_connection_lost_between_job_polls_names_the_job(monkeypatch) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"pool.scrub.scrub": 7},
+        job_states={7: [{"id": 7, "state": "RUNNING"}]},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+
+            async def close_instead_of_sleeping(_delay):
+                await client.close()
+
+            monkeypatch.setattr(
+                "aiotruenas.client.asyncio.sleep", close_instead_of_sleeping
+            )
+            with pytest.raises(TrueNASConnectionError) as excinfo:
+                await client.call("pool.scrub.scrub", job=True)
+    assert str(excinfo.value) == (
+        "polling job 7 failed: not connected; call connect() first"
+    )
 
 
 async def test_subscribe_returns_subscription_id_and_queue() -> None:

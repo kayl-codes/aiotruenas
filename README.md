@@ -49,6 +49,10 @@ lock/unlock, ...) can be polled automatically with `job=True`:
 await client.call("pool.scrub.scrub", ["tank", "START"], job=True)
 ```
 
+If a poll of the job fails (timeout, lost connection, error reply), the exception keeps its type
+and its message starts with `polling job <id> failed:`, so you can look the job up later. The job
+may still be running on the server.
+
 Connection and protocol failures are raised as typed exceptions (see `aiotruenas.exceptions`)
 rather than returned as an error code/string, so callers can `except TrueNASAuthenticationError`,
 `except TrueNASConnectionError`, etc.

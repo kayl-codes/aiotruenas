@@ -31,6 +31,7 @@ from .exceptions import (
     TrueNASCallTimeoutError,
     TrueNASConnectionClosedError,
     TrueNASConnectionError,
+    TrueNASError,
     TrueNASMalformedResponseError,
 )
 
@@ -1051,7 +1052,10 @@ class TrueNASClient:
 
         If ``job=True``, the result is treated as a job id and polled via
         ``core.get_jobs`` until it reaches a terminal state; the job's own
-        result (or error) is returned/raised instead.
+        result (or error) is returned/raised instead. If a poll itself fails
+        (e.g. it times out or the connection is lost), the error keeps its type
+        and its message starts with ``polling job <id> failed:``; the job may
+        still be running on the server.
 
         A call without a reply within ``timeout`` seconds (default: the client's
         query timeout) raises
@@ -1206,11 +1210,17 @@ class TrueNASClient:
 
         missing_count = 0
         while True:
-            jobs = await self.call(
-                "core.get_jobs",
-                [[["id", "=", job_id]]],
-                close_on_timeout=close_on_timeout,
-            )
+            try:
+                jobs = await self.call(
+                    "core.get_jobs",
+                    [[["id", "=", job_id]]],
+                    close_on_timeout=close_on_timeout,
+                )
+            except TrueNASError as exc:
+                # Name the job but keep type, attributes and cause. The
+                # instance belongs to this poll alone.
+                exc.args = (f"polling job {job_id} failed: {exc}",)
+                raise
             if jobs:
                 missing_count = 0
                 state = jobs[0].get("state")
