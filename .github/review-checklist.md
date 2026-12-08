@@ -96,6 +96,11 @@ and are the reference for these rules; the README's "Semantics" and stale-data p
 - **A test must fail without the fix (mutation probe):** for every bug fix, state in the PR which line was reverted
   or replaced and which test failed. A tolerance is pinned from both sides: the tolerated case passes and a
   near-miss (other `errname`, missing `data`, a non-optional graph) still raises.
+- **Pin a config value where the tool reads it:** a test that reads a config or workflow file asserts the value at
+  the position the consuming tool takes it from (in a GitHub workflow: the step that runs the action, then its
+  `with:` block, then the input), not anywhere in the file or step. Otherwise the same text in a comment, in another
+  step or under `env:` keeps the test green while the tool gets nothing. The mutation probe for such a test also
+  moves the value to one of these places and sees the test fail.
 - **Cancel and timeout tests prove the phase:** a test for cancellation while awaiting the response must wait for
   fresh evidence that **this** request reached the fake server (e.g. `FakeTrueNASServer.request_seen` for a method
   no earlier step of the test called, or cleared before the call) **and** that its `send()` returned (the server
