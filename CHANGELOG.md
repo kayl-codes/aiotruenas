@@ -5,6 +5,8 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-08
+
 ### Added
 
 - `TrueNASState.get_app()` returns `changelog_url`, taken from `metadata.changelog_url` of
