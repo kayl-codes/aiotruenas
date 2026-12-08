@@ -907,6 +907,92 @@ async def test_call_timeout_disconnects_client() -> None:
         assert not client.connected
 
 
+async def test_call_timeout_can_keep_the_connection_for_other_calls() -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        drop_response_for={"pool.snapshot.query", "system.info"},
+        responses={"system.version": "25.10"},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            subscription_id, queue = await client.subscribe("app.stats")
+            other_id = client._next_id_value
+            other = asyncio.create_task(client.call("system.info"))
+            await asyncio.wait_for(server.request_seen["system.info"].wait(), 2)
+            slow = asyncio.create_task(
+                client.call("pool.snapshot.query", timeout=0.5, close_on_timeout=False)
+            )
+            await asyncio.wait_for(server.request_seen["pool.snapshot.query"].wait(), 2)
+            assert not slow.done()
+
+            with pytest.raises(TrueNASCallTimeoutError):
+                await slow
+
+            assert client.connected
+            assert list(client._pending_calls) == [other_id]
+            await server.send_reply(other_id, "info")
+            assert await asyncio.wait_for(other, 2) == "info"
+            await server.send_subscription_event(subscription_id, {"msg": "changed"})
+            event = await asyncio.wait_for(queue.get(), 2)
+            assert event["msg"] == "changed"
+            assert await client.call("system.version") == "25.10"
+
+
+async def test_late_reply_after_a_kept_connection_timeout_is_discarded(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="aiotruenas")
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        drop_response_for={"system.info"},
+        responses={"system.version": "25.10"},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            timed_out_id = client._next_id_value
+            with pytest.raises(TrueNASCallTimeoutError):
+                await client.call("system.info", timeout=0.2, close_on_timeout=False)
+
+            await server.send_reply(timed_out_id, "private result")
+            error = {"code": -32001, "message": "refused\nlate"}
+            await server._connection.send(
+                json.dumps({"jsonrpc": "2.0", "id": timed_out_id, "error": error})
+            )
+
+            assert await client.call("system.version") == "25.10"
+            assert client.connected
+            assert not client._pending_calls
+    messages = [record.getMessage() for record in caplog.records]
+    own = [m for m in messages if m.startswith("TrueNAS ")]
+    assert any(f"request {timed_out_id} ('system.info') timed out" in m for m in own)
+    assert any(f"late reply to request {timed_out_id} (no error)" in m for m in own)
+    assert all("private result" not in m for m in own)
+    # The server's error text is quoted: its newline cannot start a log entry.
+    assert any("late reply" in m and r"refused\nlate" in m for m in own)
+    assert all("\n" not in m for m in own)
+
+
+@pytest.mark.parametrize("close_on_timeout", [True, False])
+async def test_job_polls_follow_close_on_timeout(close_on_timeout: bool) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"pool.scrub.scrub": 7},
+        drop_response_for={"core.get_jobs"},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            # Only the polls run on the short default; the job call has its own.
+            client._query_timeout = 0.2
+            with pytest.raises(TrueNASCallTimeoutError, match="core.get_jobs"):
+                await client.call(
+                    "pool.scrub.scrub",
+                    timeout=5,
+                    job=True,
+                    close_on_timeout=close_on_timeout,
+                )
+            assert client.connected is not close_on_timeout
+
+
 async def test_call_send_failure_does_not_deadlock(monkeypatch) -> None:
     """Regression test: a failed ``send()`` must not try to reacquire
     ``self._lock`` while the outer ``call()`` lock is still held (that

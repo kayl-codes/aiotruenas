@@ -52,8 +52,9 @@ pytest                  # unit tests against a fake websockets server (tests/fak
       result = await client.call("system.info")
   ```
   `connect()` raises typed exceptions on failure (no `return None, check .error` pattern like the
-  synchronous HA-side client). `call(method, params, *, timeout=None, job=False)` is the generic RPC
-  surface. `TrueNASState` (dict-based, cached, best-effort fallbacks) and `TrueNASSystem`
+  synchronous HA-side client). `call(method, params, *, timeout=None, job=False, close_on_timeout=True)`
+  is the generic RPC surface; a call timeout closes the shared connection unless
+  `close_on_timeout=False`. `TrueNASState` (dict-based, cached, best-effort fallbacks) and `TrueNASSystem`
   (typed frozen dataclasses from `models.py`, stateless, raises instead of falling back; system
   info, interfaces, stats) sit on top of it.
 - **Exception hierarchy**: `TrueNASError` base with subclasses for the error taxonomy carried over

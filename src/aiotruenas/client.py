@@ -745,6 +745,14 @@ class TrueNASClient:
             future = self._pending_calls.pop(msg_id, None)
             reply_hook = self._reply_hooks.pop(msg_id, None)
             if future is None or future.done():
+                # A call that timed out or was cancelled. Never log the result.
+                error = candidate.get(_KEY_ERROR)
+                _LOGGER.debug(
+                    "TrueNAS %s: discarding the late reply to request %d (%s)",
+                    self._host,
+                    msg_id,
+                    error_for_log(error) if error else "no error",
+                )
                 return
             if reply_hook is not None:
                 reply_hook(candidate)
@@ -848,8 +856,8 @@ class TrueNASClient:
         against :meth:`call` and :meth:`close` via the same lock, so
         concurrent ``connect()`` calls cannot race and clobber ``self._ws``.
         A ``connect()`` queued behind a client-side close (:meth:`close`, or a
-        call that timed out or failed) opens a fresh connection; it never
-        reports the closing one as connected.
+        call that failed, or timed out with ``close_on_timeout``) opens a fresh
+        connection; it never reports the closing one as connected.
 
         ``quiet=True`` downgrades the ``verify_ssl=False`` warning to DEBUG,
         for callers (e.g. discovery probing) that intentionally attempt many
@@ -1033,6 +1041,7 @@ class TrueNASClient:
         *,
         timeout: float | None = None,  # noqa: ASYNC109 -- deliberate public API (PROMPT.md)
         job: bool = False,
+        close_on_timeout: bool = True,
     ) -> Any:
         """Call a TrueNAS JSON-RPC method and return its ``result``.
 
@@ -1044,6 +1053,19 @@ class TrueNASClient:
         ``core.get_jobs`` until it reaches a terminal state; the job's own
         result (or error) is returned/raised instead.
 
+        A call without a reply within ``timeout`` seconds (default: the client's
+        query timeout) raises
+        :class:`~aiotruenas.exceptions.TrueNASCallTimeoutError` and closes the
+        connection, which fails every other pending call and ends every
+        subscription. With ``close_on_timeout=False`` only this call fails: use
+        it for a slow, non-essential request on a shared connection. The server
+        may still carry the request out; its late reply is discarded (logged
+        at DEBUG). A dead connection is still detected by the WebSocket
+        keepalive ping, but a server that answers pings and no requests is not:
+        :attr:`connected` stays true until a call with the default times out or
+        you call :meth:`close`. With ``job=True`` the setting also applies to
+        the ``core.get_jobs`` polls, and ``timeout`` does not.
+
         ``params`` that cannot be serialized to JSON raise the error from
         :func:`json.dumps` (e.g. ``TypeError``, ``ValueError``) before anything
         is sent; the connection stays usable.
@@ -1053,8 +1075,12 @@ class TrueNASClient:
         methods are hidden from that log (see ``_HideLoginFrames``); do not pass
         other secrets here.
         """
-        result, _ = await self._call_on_connection(method, params, call_timeout=timeout)
-        return await self._wait_for_job(result) if job else result
+        result, _ = await self._call_on_connection(
+            method, params, call_timeout=timeout, close_on_timeout=close_on_timeout
+        )
+        if not job:
+            return result
+        return await self._wait_for_job(result, close_on_timeout=close_on_timeout)
 
     async def _call_on_connection(
         self,
@@ -1064,6 +1090,7 @@ class TrueNASClient:
         call_timeout: float | None = None,
         expected_ws: ClientConnection | None = None,
         on_reply: Callable[[dict[str, Any]], None] | None = None,
+        close_on_timeout: bool = True,
     ) -> tuple[Any, ClientConnection]:
         """Send one request and return its ``result`` and the connection used.
 
@@ -1129,9 +1156,17 @@ class TrueNASClient:
             async with asyncio.timeout(effective_timeout):
                 response = await future
         except TimeoutError as e:
-            await self._close_failed_call_connection(
-                ws, f"connection closed after {method!r} timed out"
-            )
+            if close_on_timeout:
+                await self._close_failed_call_connection(
+                    ws, f"connection closed after {method!r} timed out"
+                )
+            else:
+                _LOGGER.debug(
+                    "TrueNAS %s: request %d (%r) timed out, connection kept",
+                    self._host,
+                    rpc_id,
+                    method,
+                )
             raise TrueNASCallTimeoutError(
                 f"timed out while waiting for response to {method!r}"
             ) from e
@@ -1163,7 +1198,7 @@ class TrueNASClient:
         self._pending_calls.pop(rpc_id, None)
         self._reply_hooks.pop(rpc_id, None)
 
-    async def _wait_for_job(self, job_id: Any) -> Any:
+    async def _wait_for_job(self, job_id: Any, *, close_on_timeout: bool = True) -> Any:
         if not isinstance(job_id, int) or isinstance(job_id, bool):
             raise TrueNASMalformedResponseError(
                 f"job=True expected an integer job id, got {log_repr(job_id)}"
@@ -1171,7 +1206,11 @@ class TrueNASClient:
 
         missing_count = 0
         while True:
-            jobs = await self.call("core.get_jobs", [[["id", "=", job_id]]])
+            jobs = await self.call(
+                "core.get_jobs",
+                [[["id", "=", job_id]]],
+                close_on_timeout=close_on_timeout,
+            )
             if jobs:
                 missing_count = 0
                 state = jobs[0].get("state")
