@@ -11,6 +11,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   `app.query` (kayl-codes/homeassistant-truenas#258). It is `"unknown"` for an app without one
   (no `metadata`, no key, `null`, an empty string or a value that is no string). The library does
   not validate the URL. Unlike other text fields it is not cut off after 255 characters.
+- `TrueNASClient.call(..., close_on_timeout=False)` keeps the shared connection when this call
+  times out, instead of closing it and failing every other pending call and subscription
+  (kayl-codes/homeassistant-truenas#257). With `job=True` it also covers the `core.get_jobs` polls.
+  The default stays `True`.
 
 ## [1.10.0] - 2026-12-02
 
