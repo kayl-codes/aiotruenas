@@ -122,15 +122,17 @@ of a `TrueNASConnectionClosedError` can carry.
 ### Connection lifecycle
 
 - `close()` ends the connection at once: pending calls fail with `TrueNASConnectionClosedError`
-  (`phase="disconnect"`), and every subscription queue ends. A call that times out or fails to send
-  closes the connection the same way.
+  (`phase="disconnect"`), and every subscription queue ends. A call that fails to send closes the
+  connection the same way, and so does one that times out, unless it passed `close_on_timeout=False`
+  (see below).
 - `connect()` then opens a new connection, also when it waited for a `close()` still in progress.
   Subscriptions do not carry over to the new connection: subscribe again.
 - `call(..., close_on_timeout=False)` keeps the connection when that call times out: only it raises
   `TrueNASCallTimeoutError`, other pending calls and subscriptions go on. Use it for slow,
   non-essential requests on a shared connection. The server may still carry the request out.
   A server that answers the keepalive ping but no requests keeps `connected` true this way, until
-  a call with the default times out or you call `close()`.
+  a call with the default times out or you call `close()`. With `job=True` the setting also applies
+  to the `core.get_jobs` polls; those use the client's query timeout, not `timeout`.
 - `subscribe()` raises `TrueNASConnectionClosedError` if its connection closes before it returns.
   Notifications the server sends right after its `core.subscribe` reply are already in the queue.
 - `unsubscribe()` sends `core.unsubscribe` only for a subscription of the current connection. For a
