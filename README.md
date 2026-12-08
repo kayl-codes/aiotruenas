@@ -90,6 +90,10 @@ request instead of ending as a timeout, and is treated like any other error repl
 login raises at once, while an error for `auth.me` or `core.set_options` after the login is only
 logged and `connect()` goes on. Notifications and replies to other requests are still skipped.
 
+After the login several calls can be pending, so such a reply cannot be assigned to one of them. It
+is logged as a warning and dropped: the call it was meant for ends with its timeout, which closes
+the connection unless that call uses `close_on_timeout=False`.
+
 ### Logging
 
 The client does not log with the `websockets` default logger. Its connections log through
