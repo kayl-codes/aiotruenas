@@ -732,6 +732,16 @@ class TrueNASClient:
             await self._handle_subscription_notification(ws, msg_id, candidate)
             return
 
+        if _is_unaddressed_error(candidate):
+            # Several calls can be pending here, so none of them can take it.
+            _LOGGER.warning(
+                "TrueNAS %s: error reply with a null id, which no call can be "
+                "assigned to: %s",
+                self._host,
+                error_for_log(candidate[_KEY_ERROR]),
+            )
+            return
+
         await self._handle_collection_notification(ws, candidate, params)
 
     async def _handle_rpc_response(

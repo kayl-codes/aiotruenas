@@ -21,6 +21,8 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 - With `call(..., job=True)`, an error from a `core.get_jobs` poll (timeout, lost connection,
   error reply) now names the job: the message starts with `polling job <id> failed:`. The
   exception type and its attributes are unchanged.
+- A JSON-RPC error reply with `"id": null` that arrives after the login is now logged as a warning
+  instead of being dropped without a trace. No call is failed by it, as the reply names none.
 
 ## [1.10.0] - 2026-12-02
 
