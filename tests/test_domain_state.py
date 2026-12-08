@@ -2347,8 +2347,8 @@ _CHANGELOG_URL = "https://github.com/syncthing/syncthing/releases"
         ({"metadata": {"changelog_url": 42}}, "unknown"),
         ({"metadata": {"changelog_url": [_CHANGELOG_URL]}}, "unknown"),
         (
-            {"metadata": {"changelog_url": _CHANGELOG_URL.ljust(300, "x")}},
-            _CHANGELOG_URL.ljust(255, "x"),
+            {"metadata": {"changelog_url": _CHANGELOG_URL.ljust(3000, "x")}},
+            _CHANGELOG_URL.ljust(3000, "x"),
         ),
     ],
     ids=[
@@ -2360,7 +2360,7 @@ _CHANGELOG_URL = "https://github.com/syncthing/syncthing/releases"
         "empty-value",
         "number-value",
         "list-value",
-        "truncated",
+        "long-url-kept-whole",
     ],
 )
 async def test_get_app_changelog_url(raw_app: dict, expected: str) -> None:

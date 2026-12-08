@@ -10,7 +10,7 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 - `TrueNASState.get_app()` returns `changelog_url`, taken from `metadata.changelog_url` of
   `app.query` (kayl-codes/homeassistant-truenas#258). It is `"unknown"` for an app without one
   (no `metadata`, no key, `null`, an empty string or a value that is no string). The library does
-  not validate the URL, and like other text fields it is cut off after 255 characters.
+  not validate the URL. Unlike other text fields it is not cut off after 255 characters.
 
 ## [1.10.0] - 2026-12-02
 

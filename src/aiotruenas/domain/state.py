@@ -1918,7 +1918,7 @@ class TrueNASState:
 
         ``changelog_url`` comes from ``metadata.changelog_url``, or is
         ``"unknown"`` without a non-empty string there. It is not validated as a
-        URL and, like other text fields, is cut off after 255 characters.
+        URL and, unlike other text fields, is not cut off after 255 characters.
 
         Update-job tracking (``update_jobid``/``update_progress``/...) is
         left to the caller: polling an app's upgrade job is tied to a

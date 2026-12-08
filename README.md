@@ -159,7 +159,7 @@ history.
 
 `get_app()` includes `changelog_url`, the app's `metadata.changelog_url`. It is `"unknown"` for an
 app without a non-empty string there. The value is not validated as a URL, so check its scheme
-before linking to it, and like other text fields it is cut off after 255 characters.
+before linking to it. Unlike other text fields it is not cut off after 255 characters.
 
 `get_container()` chooses `container.query` (TrueNAS 26.0+) or `virt.instance.query` from the
 TrueNAS version, which `TrueNASState` caches. The cache survives reconnects of the client, so after
