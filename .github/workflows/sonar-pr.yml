@@ -188,6 +188,10 @@ jobs:
           # whether allow-unsafe-pr-checkout is still safe here first.
           allow-unsafe-pr-checkout: true
 
+      # sonar.scm.revision: in a workflow_run job the scanner would take the
+      # revision from GITHUB_SHA, the default branch's commit, and SonarCloud
+      # would attach its quality gate check to that commit instead of the PR.
+      # It must name the same commit as the checkout's `ref:` above.
       - name: SonarQube Scan
         if: steps.head.outputs.current == 'true'
         uses: SonarSource/sonarqube-scan-action@713881670b6b3676cda39549040e2d88c70d582e # v8.2.0
@@ -199,6 +203,7 @@ jobs:
             -Dsonar.python.coverage.reportPaths=${{ runner.temp }}/sonar-pr-data/coverage.xml
             -Dsonar.host.url=https://sonarcloud.io
             -Dsonar.projectBaseDir=${{ github.workspace }}
+            -Dsonar.scm.revision=${{ github.event.workflow_run.head_sha }}
             -Dsonar.pullrequest.key=${{ env.PR_NUMBER }}
             -Dsonar.pullrequest.branch=${{ steps.head.outputs.head_ref }}
             -Dsonar.pullrequest.base=${{ steps.head.outputs.base_ref }}
