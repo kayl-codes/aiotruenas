@@ -2332,6 +2332,66 @@ async def test_get_app_honors_image_updates_for_custom_apps() -> None:
     assert result["custom1"]["update_available"] is True
 
 
+_CHANGELOG_URL = "https://github.com/syncthing/syncthing/releases"
+
+
+@pytest.mark.parametrize(
+    ("raw_app", "expected"),
+    [
+        ({"metadata": {"changelog_url": _CHANGELOG_URL}}, _CHANGELOG_URL),
+        ({}, "unknown"),
+        ({"metadata": None}, "unknown"),
+        ({"metadata": {}}, "unknown"),
+        ({"metadata": {"changelog_url": None}}, "unknown"),
+        ({"metadata": {"changelog_url": ""}}, "unknown"),
+        (
+            {"metadata": {"changelog_url": _CHANGELOG_URL.ljust(300, "x")}},
+            _CHANGELOG_URL.ljust(255, "x"),
+        ),
+    ],
+    ids=[
+        "set",
+        "no-metadata",
+        "null-metadata",
+        "no-key",
+        "null-value",
+        "empty-value",
+        "truncated",
+    ],
+)
+async def test_get_app_changelog_url(raw_app: dict, expected: str) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"app.query": [{"id": "syncthing", **raw_app}]},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            result = await state.get_app()
+
+    assert result["syncthing"]["changelog_url"] == expected
+
+
+@pytest.mark.parametrize(
+    "later_app",
+    [{}, {"metadata": {}}, {"metadata": {"changelog_url": None}}],
+    ids=["no-metadata", "no-key", "null-value"],
+)
+async def test_get_app_drops_changelog_url_that_disappears(later_app: dict) -> None:
+    first = {"id": "syncthing", "metadata": {"changelog_url": _CHANGELOG_URL}}
+    responses = {"app.query": [first]}
+    async with FakeTrueNASServer(valid_api_key=API_KEY, responses=responses) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            before = (await state.get_app())["syncthing"]["changelog_url"]
+            server.responses["app.query"] = [{"id": "syncthing", **later_app}]
+            after = (await state.get_app())["syncthing"]["changelog_url"]
+
+    assert before == _CHANGELOG_URL
+    assert after == "unknown"
+
+
 async def test_get_certificates_keys_by_name_and_derives_days_until_expiry() -> None:
     raw_certificates = [
         {

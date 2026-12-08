@@ -1916,6 +1916,10 @@ class TrueNASState:
         chart-up-to-date catalog app with a newer image digest should not
         show a phantom update.
 
+        ``changelog_url`` comes from ``metadata.changelog_url``, or is
+        ``"unknown"`` without one. It is not validated as a URL and, like other
+        text fields, is cut off after 255 characters.
+
         Update-job tracking (``update_jobid``/``update_progress``/...) is
         left to the caller: polling an app's upgrade job is tied to a
         consumer's own HA update-entity handling, not TrueNAS normalization.
@@ -1930,6 +1934,9 @@ class TrueNASState:
             )
             for vals in self._ds["app"].values():
                 vals["running"] = vals["state"] == "RUNNING"
+                # The spec default covers a missing key only, not a null value.
+                if not vals.get("changelog_url"):
+                    vals["changelog_url"] = "unknown"
                 vals["update_available"] = bool(vals.get("update_available")) or (
                     bool(vals.get("custom_app"))
                     and bool(vals.get("image_updates_available"))

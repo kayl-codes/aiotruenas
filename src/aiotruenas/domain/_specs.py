@@ -355,6 +355,7 @@ _APP_VALS: list[ApiValueSpec] = [
     },
     {"name": "image_updates_available", "type": "bool", "default": False},
     {"name": "portal", "source": "portals/Web UI", "default": "unknown"},
+    {"name": "changelog_url", "source": "metadata/changelog_url", "default": "unknown"},
     {"name": "state", "default": "unknown"},
 ]
 # Update-job tracking fields (update_jobid/update_progress/update_state/
