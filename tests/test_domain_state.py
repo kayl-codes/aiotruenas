@@ -2344,6 +2344,8 @@ _CHANGELOG_URL = "https://github.com/syncthing/syncthing/releases"
         ({"metadata": {}}, "unknown"),
         ({"metadata": {"changelog_url": None}}, "unknown"),
         ({"metadata": {"changelog_url": ""}}, "unknown"),
+        ({"metadata": {"changelog_url": 42}}, "unknown"),
+        ({"metadata": {"changelog_url": [_CHANGELOG_URL]}}, "unknown"),
         (
             {"metadata": {"changelog_url": _CHANGELOG_URL.ljust(300, "x")}},
             _CHANGELOG_URL.ljust(255, "x"),
@@ -2356,6 +2358,8 @@ _CHANGELOG_URL = "https://github.com/syncthing/syncthing/releases"
         "no-key",
         "null-value",
         "empty-value",
+        "number-value",
+        "list-value",
         "truncated",
     ],
 )

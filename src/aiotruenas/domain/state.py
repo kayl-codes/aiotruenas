@@ -1917,8 +1917,8 @@ class TrueNASState:
         show a phantom update.
 
         ``changelog_url`` comes from ``metadata.changelog_url``, or is
-        ``"unknown"`` without one. It is not validated as a URL and, like other
-        text fields, is cut off after 255 characters.
+        ``"unknown"`` without a non-empty string there. It is not validated as a
+        URL and, like other text fields, is cut off after 255 characters.
 
         Update-job tracking (``update_jobid``/``update_progress``/...) is
         left to the caller: polling an app's upgrade job is tied to a
@@ -1934,8 +1934,9 @@ class TrueNASState:
             )
             for vals in self._ds["app"].values():
                 vals["running"] = vals["state"] == "RUNNING"
-                # The spec default covers a missing key only, not a null value.
-                if not vals.get("changelog_url"):
+                # The spec default covers a missing key only, not null or a
+                # value that is no string.
+                if not (isinstance(url := vals.get("changelog_url"), str) and url):
                     vals["changelog_url"] = "unknown"
                 vals["update_available"] = bool(vals.get("update_available")) or (
                     bool(vals.get("custom_app"))
