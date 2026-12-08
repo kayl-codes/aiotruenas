@@ -83,6 +83,19 @@ def test_from_entry_max_len_none_disables_truncation(ap: ModuleType) -> None:
     assert ap.from_entry(entry, "a", max_len=None) == "x" * 300
 
 
+def test_fill_vals_truncates_unless_the_spec_lifts_the_limit(ap: ModuleType) -> None:
+    entry = {"cut": "x" * 300, "kept": "x" * 300, "short": "x" * 300}
+    vals = [
+        {"name": "cut"},
+        {"name": "kept", "max_len": None},
+        {"name": "short", "max_len": 10},
+    ]
+
+    result = ap.fill_vals({}, entry, None, vals)
+
+    assert result == {"cut": "x" * 255, "kept": "x" * 300, "short": "x" * 10}
+
+
 def test_from_entry_round_digits_ignored_for_non_float(ap: ModuleType) -> None:
     entry = {"a": "not-a-number"}
     assert ap.from_entry(entry, "a", round_digits=2) == "not-a-number"

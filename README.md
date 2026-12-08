@@ -38,7 +38,8 @@ asyncio.run(main())
 `host` is a bare hostname or IP address, without scheme or path (`truenas.local`, `192.168.1.1`);
 an IPv6 literal (`fe80::1%eth0`) works with or without brackets. `TrueNASClient` raises `ValueError` for a host
 with a scheme or path, for one with a control character (a newline, a tab, ...), because the host
-appears in log lines, and for an IPv6 zone id that is empty or has a space, a non-ASCII character or one of `[]#?@/:%`.
+appears in log lines, for an empty host and for a hostname or IPv4 address with a space or one of `[]#?@` (it would name another host in the URL; `[::1]:8443` is one too: the port goes in `port`),
+and for an IPv6 zone id that is empty or has a space, a non-ASCII character or one of `[]#?@/:%`.
 
 `call()` is a generic RPC surface — pass any TrueNAS JSON-RPC method name and its `params`
 (list or dict). Long-running operations that return a job id (scrub, replication, dataset
@@ -47,6 +48,10 @@ lock/unlock, ...) can be polled automatically with `job=True`:
 ```python
 await client.call("pool.scrub.scrub", ["tank", "START"], job=True)
 ```
+
+If a poll of the job fails (timeout, lost connection, error reply), the exception keeps its type
+and its message starts with `polling job <id> failed:`, so you can look the job up later. The job
+may still be running on the server.
 
 Connection and protocol failures are raised as typed exceptions (see `aiotruenas.exceptions`)
 rather than returned as an error code/string, so callers can `except TrueNASAuthenticationError`,
@@ -81,8 +86,9 @@ any other call. A failed login is never treated as a success.
 
 During `connect()` only one request is in flight. A JSON-RPC error reply with `"id": null` (the
 server sends it when it cannot tell which request failed) therefore counts as the answer to that
-request and raises at once instead of ending as a timeout; the login treats it like any other error
-reply. Notifications and replies to other requests are still skipped.
+request instead of ending as a timeout, and is treated like any other error reply to it: a failed
+login raises at once, while an error for `auth.me` or `core.set_options` after the login is only
+logged and `connect()` goes on. Notifications and replies to other requests are still skipped.
 
 ### Logging
 
@@ -92,18 +98,26 @@ The client does not log with the `websockets` default logger. Its connections lo
 match on the logger's name, no longer sees these records. While `websockets.client` or a logger
 above it is disabled, the client's logger drops its records too.
 
-At DEBUG, websockets logs every frame, but each text frame only with its first 48 and last 24
-characters (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`). A login request is never shown, whatever
-the size: it appears as `TEXT '<login request hidden>'`, also for a `call()` of a login method.
-Other requests show their parameters like websockets does.
+At DEBUG, websockets logs every frame, but by default each text frame only with its first 48 and
+last 24 characters (`WEBSOCKETS_MAX_LOG_SIZE` changes these lengths, `0` shows all of it). A login
+request is never shown, whatever the size: it appears as `TEXT '<login request hidden>'`, also for
+a `call()` of a login method. The filter goes by the text: any frame with `auth.login` in its first
+256 bytes is hidden, login request or not. Every other request and reply is logged as websockets
+does it, so a password or token you pass to `call()`, or one the server returns, can appear in the
+DEBUG log.
 
 Text that comes from the server (an error message, a payload, a disk name or an alert id) goes into
 the library's own log lines as a `repr`, so a newline or control character in it cannot start a
 forged log entry: a string reads `'...'` and an error `TrueNASCallError('...')`. A value that cannot
-be turned into text shows as `<unrepresentable list: RecursionError>` and keeps its log record.
+be turned into text shows as a placeholder naming its type and the error, for example
+`<unrepresentable list: RecursionError>`, and keeps its log record.
 Exception messages that quote a server value (a malformed job id, the `urls` of a `REDIRECT` login)
 read the same way. A JSON-RPC `error` that is not an object (a list, a number, ...) raises
-`TrueNASCallError` with the value as text; a string keeps its text.
+`TrueNASCallError` with the value as text; a string keeps its text. For an `error` object the text
+is the first non-empty one of `data.reason` and `message` (a default text without either), and a
+string stays as it is. An empty or zero `error` (`null`, `0`, `""`, `[]`, `{}`) counts as no error.
+Such a string kept as it is is not quoted, and neither is the server's close reason, which the text
+of a `TrueNASConnectionClosedError` can carry.
 
 ### Connection lifecycle
 
@@ -112,6 +126,11 @@ read the same way. A JSON-RPC `error` that is not an object (a list, a number, .
   closes the connection the same way.
 - `connect()` then opens a new connection, also when it waited for a `close()` still in progress.
   Subscriptions do not carry over to the new connection: subscribe again.
+- `call(..., close_on_timeout=False)` keeps the connection when that call times out: only it raises
+  `TrueNASCallTimeoutError`, other pending calls and subscriptions go on. Use it for slow,
+  non-essential requests on a shared connection. The server may still carry the request out.
+  A server that answers the keepalive ping but no requests keeps `connected` true this way, until
+  a call with the default times out or you call `close()`.
 - `subscribe()` raises `TrueNASConnectionClosedError` if its connection closes before it returns.
   Notifications the server sends right after its `core.subscribe` reply are already in the queue.
 - `unsubscribe()` sends `core.unsubscribe` only for a subscription of the current connection. For a
@@ -146,6 +165,10 @@ Supported endpoints so far: `get_pool()`, `get_dataset()`, `get_cloudsync()`, `g
 `get_systeminfo()`, `get_systemstats()`. This covers the full endpoint set migrated from consumer
 integrations' own normalization code — see [MIGRATION_PLAN.md](MIGRATION_PLAN.md) for details and
 history.
+
+`get_app()` includes `changelog_url`, the app's `metadata.changelog_url`. It is `"unknown"` for an
+app without a non-empty string there. The value is not validated as a URL, so check its scheme
+before linking to it. Unlike other text fields it is not cut off after 255 characters.
 
 `get_container()` chooses `container.query` (TrueNAS 26.0+) or `virt.instance.query` from the
 TrueNAS version, which `TrueNASState` caches. The cache survives reconnects of the client, so after

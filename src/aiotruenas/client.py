@@ -8,12 +8,13 @@ import ipaddress
 import json
 import logging
 import ssl
+import unicodedata
 from collections.abc import Callable
 from typing import Any, Self
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
-from websockets.frames import Frame
+from websockets.frames import CloseCode, Frame
 from websockets.protocol import State
 
 from ._errors import (
@@ -30,6 +31,7 @@ from .exceptions import (
     TrueNASCallTimeoutError,
     TrueNASConnectionClosedError,
     TrueNASConnectionError,
+    TrueNASError,
     TrueNASMalformedResponseError,
 )
 
@@ -248,13 +250,24 @@ def _check_login_ex_result(result: Any) -> None:
 #: Characters a zone id may not have: they delimit the parts of a URL.
 _ZONE_ID_RESERVED_CHARS = "[]#?@/:%"
 
+#: Characters a host that is not an IPv6 literal may not have: brackets belong
+#: only around an IPv6 address, and ``#``, ``?`` and ``@`` would end the host
+#: in a URL (``u:p@evil.example`` connects to ``evil.example``).
+_HOST_RESERVED_CHARS = "[]#?@ "
+
 
 def _url_host(host: str) -> str:
     """Return ``host`` as it goes into a URL: an IPv6 literal gets its brackets.
 
     Only text that parses as an IPv6 address (a zone id such as ``%eth0``
     included) is bracketed. A name with a colon in it (``"nas:8443"``) is left
-    alone, as is a host that already has its brackets.
+    alone, as is a host that already has its brackets. A host that is not an
+    IPv6 literal may not be empty or have a space or any of ``[]#?@``, also as
+    a look-alike that Unicode folds into one (``"nas.local?x"``,
+    ``"user:key@evil.example"``, ``"[fe80::1]%eth0"``, ``"[::1]:8443"``):
+    ``ValueError``, as the URL would otherwise name another host or fail only
+    in :meth:`connect`. The message does not repeat the host, which may carry
+    a key.
 
     The address is parsed without its zone id, which is checked here:
     ``ipaddress`` takes any text as a zone id, but one with a character such as
@@ -271,6 +284,17 @@ def _url_host(host: str) -> str:
     try:
         ipaddress.IPv6Address(address)
     except ValueError:
+        # NFKC: urllib turns a fullwidth "＠" into "@" and rejects the URL.
+        if not host or any(
+            c in _HOST_RESERVED_CHARS for c in unicodedata.normalize("NFKC", host)
+        ):
+            # The value is left out of the message: it may be "user:key@host".
+            raise ValueError(
+                "Invalid host value. It is not a valid IPv6 address, and a hostname "
+                "or an IPv4 address may not be empty or have a space or any of "
+                f"'{_HOST_RESERVED_CHARS.strip()}' (brackets belong only around an "
+                "IPv6 address, and the port goes in the 'port' argument)"
+            ) from None
         return host
     if has_zone and not (
         zone_id
@@ -279,9 +303,25 @@ def _url_host(host: str) -> str:
         raise ValueError(
             "Invalid host value. The zone id of an IPv6 address must not be empty "
             "and may only have printable ASCII characters other than spaces and "
-            f"'{_ZONE_ID_RESERVED_CHARS}', got {host!r}"
+            f"'{_ZONE_ID_RESERVED_CHARS}'"
         )
     return host if bracketed else f"[{host}]"
+
+
+def _close_detail(exc: BaseException) -> str | None:
+    """Return what a closed connection says about why: a code name or the reason.
+
+    Reads ``exc.rcvd`` (the close frame the server sent), as ``ConnectionClosed.code``
+    and ``.reason`` are deprecated. Without a received frame the closure was
+    abnormal; a code that has a name (a ``CloseCode``) is reported by that name,
+    any other code by the reason the server gave. Any other error gives its
+    ``reason`` attribute if it has one (``ssl.SSLError`` does), else ``None``.
+    """
+    if not isinstance(exc, ConnectionClosed):
+        return getattr(exc, "reason", None) or None
+    rcvd = exc.rcvd
+    code = CloseCode.ABNORMAL_CLOSURE if rcvd is None else rcvd.code
+    return getattr(code, "name", None) or (rcvd.reason if rcvd else "") or None
 
 
 class TrueNASClient:
@@ -314,7 +354,9 @@ class TrueNASClient:
         ``ValueError``. A host with a control character (a newline, a
         tab, ...) raises
         ``ValueError`` too: the host appears in log lines, where a newline
-        would start a forged entry.
+        would start a forged entry. So does a hostname or IPv4 address with a
+        space or one of ``[]#?@``: it would name another host in the URL or
+        fail only in :meth:`connect`.
 
         ``username`` is the TrueNAS user that owns ``api_key``. With it, the
         login uses ``auth.login_ex`` (mechanism ``API_KEY_PLAIN``), which
@@ -648,11 +690,8 @@ class TrueNASClient:
         try:
             return await ws.recv(), None
         except (OSError, WebSocketException) as exc:
-            reason = getattr(getattr(exc, "code", None), "name", None) or getattr(
-                exc, "reason", None
-            )
             # The server chooses the close reason, so it is logged as a repr.
-            detail = reason or str(exc)
+            detail = _close_detail(exc) or str(exc)
             _LOGGER.warning(
                 "TrueNAS websocket connection closed (%s): %s",
                 exc.__class__.__name__,
@@ -707,6 +746,14 @@ class TrueNASClient:
             future = self._pending_calls.pop(msg_id, None)
             reply_hook = self._reply_hooks.pop(msg_id, None)
             if future is None or future.done():
+                # A call that timed out or was cancelled. Never log the result.
+                error = candidate.get(_KEY_ERROR)
+                _LOGGER.debug(
+                    "TrueNAS %s: discarding the late reply to request %d (%s)",
+                    self._host,
+                    msg_id,
+                    error_for_log(error) if error else "no error",
+                )
                 return
             if reply_hook is not None:
                 reply_hook(candidate)
@@ -810,8 +857,8 @@ class TrueNASClient:
         against :meth:`call` and :meth:`close` via the same lock, so
         concurrent ``connect()`` calls cannot race and clobber ``self._ws``.
         A ``connect()`` queued behind a client-side close (:meth:`close`, or a
-        call that timed out or failed) opens a fresh connection; it never
-        reports the closing one as connected.
+        call that failed, or timed out with ``close_on_timeout``) opens a fresh
+        connection; it never reports the closing one as connected.
 
         ``quiet=True`` downgrades the ``verify_ssl=False`` warning to DEBUG,
         for callers (e.g. discovery probing) that intentionally attempt many
@@ -995,6 +1042,7 @@ class TrueNASClient:
         *,
         timeout: float | None = None,  # noqa: ASYNC109 -- deliberate public API (PROMPT.md)
         job: bool = False,
+        close_on_timeout: bool = True,
     ) -> Any:
         """Call a TrueNAS JSON-RPC method and return its ``result``.
 
@@ -1004,7 +1052,23 @@ class TrueNASClient:
 
         If ``job=True``, the result is treated as a job id and polled via
         ``core.get_jobs`` until it reaches a terminal state; the job's own
-        result (or error) is returned/raised instead.
+        result (or error) is returned/raised instead. If a poll itself fails
+        (e.g. it times out or the connection is lost), the error keeps its type
+        and its message starts with ``polling job <id> failed:``; the job may
+        still be running on the server.
+
+        A call without a reply within ``timeout`` seconds (default: the client's
+        query timeout) raises
+        :class:`~aiotruenas.exceptions.TrueNASCallTimeoutError` and closes the
+        connection, which fails every other pending call and ends every
+        subscription. With ``close_on_timeout=False`` only this call fails: use
+        it for a slow, non-essential request on a shared connection. The server
+        may still carry the request out; its late reply is discarded (logged
+        at DEBUG). A dead connection is still detected by the WebSocket
+        keepalive ping, but a server that answers pings and no requests is not:
+        :attr:`connected` stays true until a call with the default times out or
+        you call :meth:`close`. With ``job=True`` the setting also applies to
+        the ``core.get_jobs`` polls, and ``timeout`` does not.
 
         ``params`` that cannot be serialized to JSON raise the error from
         :func:`json.dumps` (e.g. ``TypeError``, ``ValueError``) before anything
@@ -1015,8 +1079,12 @@ class TrueNASClient:
         methods are hidden from that log (see ``_HideLoginFrames``); do not pass
         other secrets here.
         """
-        result, _ = await self._call_on_connection(method, params, call_timeout=timeout)
-        return await self._wait_for_job(result) if job else result
+        result, _ = await self._call_on_connection(
+            method, params, call_timeout=timeout, close_on_timeout=close_on_timeout
+        )
+        if not job:
+            return result
+        return await self._wait_for_job(result, close_on_timeout=close_on_timeout)
 
     async def _call_on_connection(
         self,
@@ -1026,6 +1094,7 @@ class TrueNASClient:
         call_timeout: float | None = None,
         expected_ws: ClientConnection | None = None,
         on_reply: Callable[[dict[str, Any]], None] | None = None,
+        close_on_timeout: bool = True,
     ) -> tuple[Any, ClientConnection]:
         """Send one request and return its ``result`` and the connection used.
 
@@ -1091,9 +1160,17 @@ class TrueNASClient:
             async with asyncio.timeout(effective_timeout):
                 response = await future
         except TimeoutError as e:
-            await self._close_failed_call_connection(
-                ws, f"connection closed after {method!r} timed out"
-            )
+            if close_on_timeout:
+                await self._close_failed_call_connection(
+                    ws, f"connection closed after {method!r} timed out"
+                )
+            else:
+                _LOGGER.debug(
+                    "TrueNAS %s: request %d (%r) timed out, connection kept",
+                    self._host,
+                    rpc_id,
+                    method,
+                )
             raise TrueNASCallTimeoutError(
                 f"timed out while waiting for response to {method!r}"
             ) from e
@@ -1125,7 +1202,7 @@ class TrueNASClient:
         self._pending_calls.pop(rpc_id, None)
         self._reply_hooks.pop(rpc_id, None)
 
-    async def _wait_for_job(self, job_id: Any) -> Any:
+    async def _wait_for_job(self, job_id: Any, *, close_on_timeout: bool = True) -> Any:
         if not isinstance(job_id, int) or isinstance(job_id, bool):
             raise TrueNASMalformedResponseError(
                 f"job=True expected an integer job id, got {log_repr(job_id)}"
@@ -1133,7 +1210,17 @@ class TrueNASClient:
 
         missing_count = 0
         while True:
-            jobs = await self.call("core.get_jobs", [[["id", "=", job_id]]])
+            try:
+                jobs = await self.call(
+                    "core.get_jobs",
+                    [[["id", "=", job_id]]],
+                    close_on_timeout=close_on_timeout,
+                )
+            except TrueNASError as exc:
+                # Name the job but keep type, attributes and cause. The
+                # instance belongs to this poll alone.
+                exc.args = (f"polling job {job_id} failed: {exc}",)
+                raise
             if jobs:
                 missing_count = 0
                 state = jobs[0].get("state")

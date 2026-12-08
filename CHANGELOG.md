@@ -7,6 +7,25 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ### Added
 
+- `TrueNASState.get_app()` returns `changelog_url`, taken from `metadata.changelog_url` of
+  `app.query` (kayl-codes/homeassistant-truenas#258). It is `"unknown"` for an app without one
+  (no `metadata`, no key, `null`, an empty string or a value that is no string). The library does
+  not validate the URL. Unlike other text fields it is not cut off after 255 characters.
+- `TrueNASClient.call(..., close_on_timeout=False)` keeps the shared connection when this call
+  times out, instead of closing it and failing every other pending call and subscription
+  (kayl-codes/homeassistant-truenas#257). With `job=True` it also covers the `core.get_jobs` polls.
+  The default stays `True`.
+
+### Fixed
+
+- With `call(..., job=True)`, an error from a `core.get_jobs` poll (timeout, lost connection,
+  error reply) now names the job: the message starts with `polling job <id> failed:`. The
+  exception type and its attributes are unchanged.
+
+## [1.10.0] - 2026-12-02
+
+### Added
+
 - `TrueNASClient(..., username=...)` and the read-only `TrueNASClient.username` property
   (kayl-codes/homeassistant-truenas#242). With a username, the login uses `auth.login_ex` with
   mechanism `API_KEY_PLAIN`, which TrueNAS keeps supporting beyond v27. Its `response_type` is
@@ -44,6 +63,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   lines stays as the caller gave it. A zone id may be any printable ASCII text except spaces and
   `[]#?@/:%` (`eth0`, `br-lan`, `eth0.100`, `a+b`); an empty one, or one with such a character or a
   non-ASCII one, raises `ValueError` in the constructor instead of failing later in `connect()`.
+  An empty host and a hostname or IPv4 address with a space or one of `[]#?@` (`nas.local?x`,
+  `user:key@evil.example`, `[fe80::1]%eth0`, `[::1]:8443`, also with a fullwidth look-alike such as
+  `＠`) raise `ValueError` too: they used to pass the constructor and then fail in `connect()` or,
+  with `@`, connect to another host. The message does not repeat the host, which may carry a key.
 - `TrueNASState` no longer writes server-supplied free text raw into its log, so a newline or
   control character in it can no longer start a forged log entry. These now show it as a
   `repr`: the reason in the WARNING that announces a failing endpoint (`Failed to update ...`,
@@ -88,7 +111,8 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   that case, and read as before otherwise. A JSON-RPC `error` that is not an object (a list, a
   number, ...), and an `error` object whose `message` or `data.reason` is not a string (this
   includes a failed job's `error`), reach `TrueNASCallError` the same way instead of as the raw
-  value; a string keeps its text. This is hardening, not a reproduced bug: on Python 3.14.7 `json.loads` stops
+  value; a string keeps its text, and an empty or zero `error` still counts as no error. This is
+  hardening, not a reproduced bug: on Python 3.14.7 `json.loads` stops
   parsing a reply nested about 16,900 levels deep, before `repr()` fails at about 20,600.
 - `TrueNASState`'s per-graph log lines (the UPS and system-stats netdata graphs) now pass the
   graph name as a logging argument instead of building it into the message template. A `%` in
@@ -96,9 +120,10 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   logging-error traceback on stderr). Today the names are fixed constants without a `%`, so this
   is hardening and no log text changes. The same goes for the RPC method name in the "Malformed
   ... response" line of the list endpoints.
-- The API key no longer appears in websockets' DEBUG frame log. That log shows the first 48 and
-  the last 24 characters of each text frame (all of it with `WEBSOCKETS_MAX_LOG_SIZE=0`), which
-  exposed the last characters of the key on the `auth.login_with_api_key` frame. The client's
+- The API key no longer appears in websockets' DEBUG frame log. That log shows, by default, the
+  first 48 and the last 24 characters of each text frame (all of it with
+  `WEBSOCKETS_MAX_LOG_SIZE=0`), which exposed the last characters of the key on the
+  `auth.login_with_api_key` frame. The client's
   connections now log through the logger `websockets.client.aiotruenas`, a child of
   `websockets.client`: level and handlers set on `websockets` or `websockets.client` still apply,
   but a logging filter on `websockets.client` or a match on that logger's name no longer sees
@@ -125,6 +150,12 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   release is not reported. Other call errors, and a missing `directoryservices.status` once the
   config exists, are still raised. A real server answers an unknown method with JSON-RPC `-32601`
   and no `errname`, so the check accepts both.
+- The websocket close reason in the WARNING `TrueNAS websocket connection closed` is no longer
+  read through `ConnectionClosed.code` and `.reason`, which websockets has deprecated since 13.1
+  and which raised a `DeprecationWarning` (an error under `-W error`) on every close. The client
+  reads the received close frame (`ConnectionClosed.rcvd`) instead. The log text does not change:
+  `ABNORMAL_CLOSURE` when the connection ended without a close frame, a close code with a name by
+  that name, any other code by the reason the server gave, else the exception text.
 
 ## [1.9.0] - 2026-11-03
 

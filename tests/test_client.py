@@ -9,6 +9,8 @@ import logging
 import socket
 import ssl
 import sys
+import traceback
+import warnings
 from collections.abc import Callable
 from typing import cast
 
@@ -17,7 +19,7 @@ import trustme
 from fake_server import NO_RESULT, FakeTrueNASServer, RawEnvelope
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosedError
-from websockets.frames import Close, Frame, Opcode
+from websockets.frames import Close, CloseCode, Frame, Opcode
 from websockets.protocol import State
 from websockets.uri import parse_uri
 
@@ -39,6 +41,7 @@ from aiotruenas.client import (
     _LOGIN_FRAME_HEAD,
     _LOGIN_FRAME_PLACEHOLDER,
     _check_login_ex_result,
+    _close_detail,
     _HideLoginFrames,
     _is_unaddressed_error,
     _secret_frame,
@@ -904,6 +907,97 @@ async def test_call_timeout_disconnects_client() -> None:
         assert not client.connected
 
 
+async def test_call_timeout_can_keep_the_connection_for_other_calls() -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        drop_response_for={"pool.snapshot.query", "system.info"},
+        responses={"system.version": "25.10"},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            subscription_id, queue = await client.subscribe("app.stats")
+            other_id = client._next_id_value
+            other = asyncio.create_task(client.call("system.info"))
+            await asyncio.wait_for(server.request_seen["system.info"].wait(), 2)
+            slow = asyncio.create_task(
+                client.call("pool.snapshot.query", timeout=0.5, close_on_timeout=False)
+            )
+            await asyncio.wait_for(server.request_seen["pool.snapshot.query"].wait(), 2)
+            assert not slow.done()
+
+            with pytest.raises(TrueNASCallTimeoutError):
+                await slow
+
+            assert client.connected
+            assert list(client._pending_calls) == [other_id]
+            await server.send_reply(other_id, "info")
+            assert await asyncio.wait_for(other, 2) == "info"
+            await server.send_subscription_event(subscription_id, {"msg": "changed"})
+            event = await asyncio.wait_for(queue.get(), 2)
+            assert event["msg"] == "changed"
+            assert await client.call("system.version") == "25.10"
+
+
+async def test_late_reply_after_a_kept_connection_timeout_is_discarded(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="aiotruenas")
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        drop_response_for={"system.info"},
+        responses={"system.version": "25.10"},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            timed_out_id = client._next_id_value
+            with pytest.raises(TrueNASCallTimeoutError):
+                await client.call("system.info", timeout=0.2, close_on_timeout=False)
+
+            await server.send_reply(timed_out_id, "private result")
+            error = {"code": -32001, "message": "refused\nlate"}
+            await server._connection.send(
+                json.dumps({"jsonrpc": "2.0", "id": timed_out_id, "error": error})
+            )
+
+            assert await client.call("system.version") == "25.10"
+            assert client.connected
+            assert not client._pending_calls
+    messages = [record.getMessage() for record in caplog.records]
+    own = [m for m in messages if m.startswith("TrueNAS ")]
+    assert any(f"request {timed_out_id} ('system.info') timed out" in m for m in own)
+    assert any(f"late reply to request {timed_out_id} (no error)" in m for m in own)
+    assert all("private result" not in m for m in own)
+    # The server's error text is quoted: its newline cannot start a log entry.
+    assert any("late reply" in m and r"refused\nlate" in m for m in own)
+    assert all("\n" not in m for m in own)
+
+
+@pytest.mark.parametrize("close_on_timeout", [True, False])
+async def test_job_polls_follow_close_on_timeout(close_on_timeout: bool) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"pool.scrub.scrub": 7},
+        drop_response_for={"core.get_jobs"},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            # Only the polls run on the short default; the job call has its own.
+            client._query_timeout = 0.2
+            with pytest.raises(TrueNASCallTimeoutError) as excinfo:
+                await client.call(
+                    "pool.scrub.scrub",
+                    timeout=5,
+                    job=True,
+                    close_on_timeout=close_on_timeout,
+                )
+            assert str(excinfo.value) == (
+                "polling job 7 failed: "
+                "timed out while waiting for response to 'core.get_jobs'"
+            )
+            assert isinstance(excinfo.value.__cause__, TimeoutError)
+            assert client.connected is not close_on_timeout
+
+
 async def test_call_send_failure_does_not_deadlock(monkeypatch) -> None:
     """Regression test: a failed ``send()`` must not try to reacquire
     ``self._lock`` while the outer ``call()`` lock is still held (that
@@ -1108,8 +1202,10 @@ async def test_job_polling_raises_on_failed_job(monkeypatch) -> None:
     ) as server:
         async with make_client(server) as client:
             await client.connect()
-            with pytest.raises(TrueNASCallError, match="replication failed"):
+            with pytest.raises(TrueNASCallError) as excinfo:
                 await client.call("replication.run", [1], job=True)
+            # The job's own error is not a failed poll: no prefix.
+            assert str(excinfo.value) == "replication failed"
 
 
 # --- Table-driven round-trip coverage for the RPC method catalog ----------
@@ -2105,8 +2201,72 @@ async def test_job_polling_gives_up_on_job_that_never_appears(monkeypatch) -> No
     ) as server:
         async with make_client(server) as client:
             await client.connect()
-            with pytest.raises(TrueNASMalformedResponseError):
+            with pytest.raises(TrueNASMalformedResponseError) as excinfo:
                 await client.call("pool.scrub.scrub", ["tank", "START"], job=True)
+            assert str(excinfo.value).startswith("job 999 did not appear")
+
+
+async def test_job_poll_error_reply_names_the_job_and_keeps_its_fields() -> None:
+    error = {
+        "code": -32001,
+        "message": "Method call error",
+        "data": {"errname": "EFAULT", "reason": "jobs unavailable"},
+    }
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"pool.scrub.scrub": 7, "core.get_jobs": {"error": error}},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            with pytest.raises(TrueNASCallError) as excinfo:
+                await client.call("pool.scrub.scrub", job=True)
+    assert str(excinfo.value) == "polling job 7 failed: jobs unavailable"
+    assert excinfo.value.code == -32001
+    assert excinfo.value.errname == "EFAULT"
+    assert excinfo.value.reason == "jobs unavailable"
+
+
+async def test_connection_lost_during_a_job_poll_names_the_job() -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"pool.scrub.scrub": 7},
+        close_on_method={"core.get_jobs"},
+        drop_response_for={"system.info"},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            other = asyncio.create_task(client.call("system.info"))
+            await asyncio.wait_for(server.request_seen["system.info"].wait(), 5)
+            with pytest.raises(TrueNASConnectionClosedError) as excinfo:
+                await client.call("pool.scrub.scrub", job=True)
+            with pytest.raises(TrueNASConnectionClosedError) as other_info:
+                await other
+    assert str(excinfo.value).startswith("polling job 7 failed: ")
+    assert excinfo.value.phase == "disconnect"
+    # The same lost connection fails the other call without the job's name.
+    assert "polling job" not in str(other_info.value)
+
+
+async def test_connection_lost_between_job_polls_names_the_job(monkeypatch) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"pool.scrub.scrub": 7},
+        job_states={7: [{"id": 7, "state": "RUNNING"}]},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+
+            async def close_instead_of_sleeping(_delay):
+                await client.close()
+
+            monkeypatch.setattr(
+                "aiotruenas.client.asyncio.sleep", close_instead_of_sleeping
+            )
+            with pytest.raises(TrueNASConnectionError) as excinfo:
+                await client.call("pool.scrub.scrub", job=True)
+    assert str(excinfo.value) == (
+        "polling job 7 failed: not connected; call connect() first"
+    )
 
 
 async def test_subscribe_returns_subscription_id_and_queue() -> None:
@@ -2873,6 +3033,50 @@ async def test_close_without_a_reason_still_says_so(caplog) -> None:
     assert "no reason provided" in records[0].getMessage()
 
 
+def _ssl_error(reason: str) -> ssl.SSLError:
+    error = ssl.SSLError(1, "[SSL] long OpenSSL text")
+    error.reason = reason
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        pytest.param(ConnectionClosedError(None, None), "ABNORMAL_CLOSURE", id="none"),
+        pytest.param(
+            ConnectionClosedError(Close(1011, "overloaded"), None),
+            "overloaded",
+            id="int-code-gives-the-reason",
+        ),
+        pytest.param(
+            ConnectionClosedError(Close(CloseCode.INTERNAL_ERROR, "overloaded"), None),
+            "INTERNAL_ERROR",
+            id="named-code-gives-the-name",
+        ),
+        pytest.param(
+            ConnectionClosedError(Close(4000, ""), None), None, id="no-reason-no-name"
+        ),
+        pytest.param(OSError("reset"), None, id="not-a-close"),
+        pytest.param(
+            _ssl_error("WRONG_VERSION_NUMBER"), "WRONG_VERSION_NUMBER", id="ssl"
+        ),
+    ],
+)
+async def test_close_detail_is_logged_without_the_deprecated_attributes(
+    error: BaseException, detail: str | None, caplog
+) -> None:
+    """``ConnectionClosed.code`` and ``.reason`` warn: a warning here fails."""
+    ws = cast(ClientConnection, _ClosedWebSocket(error))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            await TrueNASClient._receive_message(ws)
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert records[0].getMessage().endswith(f": {(detail or str(error))!r}")
+    assert _close_detail(error) == detail
+
+
 def _nested_beyond_the_recursion_limit() -> list:
     value: list = []
     for _ in range(sys.getrecursionlimit() * 100):
@@ -3093,6 +3297,28 @@ async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:
         pytest.param("[fe80::1%]", id="bracketed-ipv6-zone-empty"),
         pytest.param("[fe80::1%a#b]", id="bracketed-ipv6-zone-fragment"),
         pytest.param("[fe80::1%a]b]", id="bracketed-ipv6-zone-closing-bracket"),
+        pytest.param("nas.local?x", id="name-query"),
+        pytest.param("nas.local#x", id="name-fragment"),
+        pytest.param("user:key@evil.example", id="name-userinfo"),
+        pytest.param("nas local", id="name-space"),
+        pytest.param("192.0.2.1?x", id="ipv4-query"),
+        pytest.param("[fe80::1]%eth0", id="brackets-around-the-address-only"),
+        pytest.param("[fe80::1", id="ipv6-unbalanced-opening-bracket"),
+        pytest.param("fe80::1]", id="ipv6-unbalanced-closing-bracket"),
+        pytest.param("[nas.local]", id="bracketed-name"),
+        pytest.param("[192.0.2.1]", id="bracketed-ipv4"),
+        pytest.param("[::1]?x", id="ipv6-brackets-then-query"),
+        pytest.param("[::1]:8443", id="bracketed-ipv6-with-port"),
+        pytest.param("[fe80::1%eth0]:8443", id="bracketed-ipv6-zone-with-port"),
+        pytest.param("[fe80::g]", id="bracketed-ipv6-typo"),
+        pytest.param("nas.local ", id="name-trailing-space"),
+        pytest.param(" nas.local", id="name-leading-space"),
+        pytest.param("::1 ", id="ipv6-trailing-space"),
+        pytest.param("", id="empty"),
+        pytest.param("nas.local＠evil", id="fullwidth-userinfo"),
+        pytest.param("nas.local＃x", id="fullwidth-fragment"),
+        pytest.param("nas.local？x", id="fullwidth-query"),
+        pytest.param("［nas.local］", id="fullwidth-brackets"),
     ],
 )
 def test_client_rejects_a_host_that_is_not_a_bare_hostname(host: str) -> None:
@@ -3158,11 +3384,46 @@ def test_client_brackets_an_ipv6_literal_in_the_url(
 
 @pytest.mark.parametrize(
     "host",
-    ["[::1]", "[fe80::1%eth0]", "[fe80::1%a+b]", "nas:8443", "nas.local", "192.0.2.1"],
+    [
+        "[::1]",
+        "[fe80::1%eth0]",
+        "[fe80::1%a+b]",
+        "nas:8443",
+        "nas.local",
+        "nas.local.",
+        "nas",
+        "nas_1.local",
+        "nas-1.example",
+        "192.0.2.1",
+        "bücher.example",
+    ],
 )
 def test_client_leaves_a_bracketed_host_and_a_name_alone(host: str) -> None:
     client = TrueNASClient(host, API_KEY)
     assert client._url == f"wss://{host}/api/current"
+
+
+@pytest.mark.parametrize(
+    "host", ["user:secret-key@evil.example", "secret-key@x.example"]
+)
+def test_a_rejected_host_is_not_repeated_in_the_message(host: str) -> None:
+    """A host with ``@`` is often ``user:key@host``: the key must not end up in
+    the exception text, and so not in a log or traceback. The host is a
+    parameter so that the call line a traceback quotes does not hold the key."""
+    with pytest.raises(ValueError, match="Invalid host value") as excinfo:
+        TrueNASClient(host, API_KEY)
+    assert "secret-key" not in str(excinfo.value)
+    # The ipaddress error that led here quotes the host: without ``from None``
+    # it would still print in the traceback, as the context of this error.
+    assert "secret-key" not in "".join(traceback.format_exception(excinfo.value))
+
+
+@pytest.mark.parametrize("host", ["fe80::1%secret-key@x", "[fe80::1%secret-key?x]"])
+def test_a_rejected_zone_id_is_not_repeated_in_the_message(host: str) -> None:
+    """The same holds for the zone-id check: the host stays out of the text."""
+    with pytest.raises(ValueError, match="Invalid host value") as excinfo:
+        TrueNASClient(host, API_KEY)
+    assert "secret-key" not in str(excinfo.value)
 
 
 @pytest.mark.parametrize("host", ["fe80::1%a/b", "fe80::1%ab", "[fe80::1%a/b]"])
