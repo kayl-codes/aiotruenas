@@ -59,6 +59,33 @@ and are the reference for these rules; the README's "Semantics" and stale-data p
   every other call. Connection setup is the exception: `connect()` holds the lock through the login handshake on
   purpose (no call can run before login, and concurrent `connect()`s must not race). A failure
   or cancel while holding it must not leave the lock held or the connection unusable for the next call.
+- **Reconnect and subscriptions:** check that `_pending_calls`, `_subscriptions` and option state stay consistent
+  across a reconnect, parallel `connect()` or call invocations and replies from an old session, and that no reply
+  from the old connection reaches a call on the new one. Evidence: RS-007 (15 findings).
+- **Malformed responses:** check that a reply with a wrong type, an unhashable, missing or placeholder value (`None`,
+  `""`, `"N/A"`) raises `TrueNASMalformedResponseError` rather than `TypeError`/`KeyError` or silently wrong data.
+  Evidence: RS-009 (30 findings).
+- **Numeric edge values:** check that `bool` (a subclass of `int`), NaN, inf, huge ints, negatives and overflow are
+  rejected or handled deliberately. Evidence: RS-010 (16 findings).
+- **Pool and dataset capacity:** check that missing, contradictory or impossible fields (used > size, zero sums)
+  yield `None` or an error, not 0 or a plausible value. Evidence: RS-013 (7 findings).
+- **Alert-level warnings:** check that deduplication of unknown levels is unambiguous, bounded in size, thread-safe
+  and robust against deeply nested or unhashable values. Evidence: RS-014 (10 findings).
+- **Host and URL:** check that host, IPv6 zone (`%`), port and special characters are validated and escaped when the
+  URL is built, and that credentials or sensitive parts reach neither URL error texts nor logs. Evidence: RS-015
+  (4 findings).
+- **Netdata and system statistics:** check that graph series, averages, aliases (e.g. interface names) and stale data
+  points are read correctly and assigned to the right field, also with an empty or reordered legend. Evidence: RS-016
+  (15 findings).
+- **`set_version` and version detection:** check that `set_version`, detection and refresh behave correctly under
+  races, errors and a non-`str` type, without leaving half-set state. Evidence: RS-017 (7 findings).
+- **Type annotations and models:** check that annotations and return types match what is actually returned (`None`
+  cases, `Sequence` instead of `list`), and that result models are immutable (`frozen`, tuples instead of lists).
+  Evidence: RS-012 (7 findings).
+- **Package metadata:** check that version, classifiers, `py.typed` and the package file set match the release.
+  Evidence: RS-002 (5 findings).
+- **`verify_live` example script:** check that the script reports failure and success correctly via exit code and
+  output, and never treats an internal error (own exception, missing reply) as OK. Evidence: RS-018 (9 findings).
 - **State follows confirmation:** state that records a request as done (e.g.
   `_private_methods_ws`, the connection the option was sent on) is set only after the
   awaited confirmation has returned, never before the `await`. State that only records
@@ -89,7 +116,7 @@ and are the reference for these rules; the README's "Semantics" and stale-data p
   it forges a log entry the same way. Log it as `%r`, or reject control characters where it enters
   (`TrueNASClient.__init__`); flag a caller value logged raw.
 - **Docs follow behaviour:** a change to what a public method raises, tolerates or returns updates its docstring,
-  the README contract text and `CHANGELOG.md` (`[Unreleased]`) in the same PR.
+  the README contract text, `CHANGELOG.md` (`[Unreleased]`) and, where affected, `CLAUDE.md` in the same PR.
 
 ## Tests
 
@@ -141,3 +168,11 @@ and are the reference for these rules; the README's "Semantics" and stale-data p
   actually sends (live run or middleware source), including the "no data" shapes (e.g. a netdata graph item with
   `legend: ["time"]` and empty aggregations), not just the happy path.
 - **One possibly-raising call per `pytest.raises` block** (SonarQube S5778).
+
+## Accepted decisions — do not flag
+
+Decided with a reason in the thread. Do not report as a finding unless the reason no longer holds.
+
+- **SH-447:** `dictConfig` on `websockets.client.aiotruenas` does not remove the login filter. Probed on Python 3.14:
+  `logging.config` removes handlers, not filters, and `_websockets_logger()` re-attaches the filter on every
+  `connect()` (idempotent).
