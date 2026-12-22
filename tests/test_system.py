@@ -1656,3 +1656,11 @@ def test_primary_error_keeps_the_timeout_over_a_lost_socket_symptom() -> None:
     )
     root = TrueNASCallTimeoutError("timed out while waiting for response")
     assert system_module._primary_error([("a", symptom), ("b", root)]) is root
+
+
+def test_public_closed_error_on_call_is_a_root_cause_not_a_symptom() -> None:
+    """Only the private type counts as a symptom; the public one stays a cause."""
+    public = TrueNASConnectionClosedError("reset while sending", phase="call")
+    root = TrueNASCallTimeoutError("timed out while waiting for response")
+    assert system_module._primary_error([("a", root), ("b", public)]) is root
+    assert system_module._primary_error([("a", public), ("b", root)]) is public

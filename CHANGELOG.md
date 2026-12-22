@@ -40,7 +40,7 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 ### Changed
 
 - The log line "TrueNAS websocket connection closed" is no longer a WARNING for every close: it is
-  INFO for a clean close by TrueNAS (e.g. a reboot), DEBUG when the client detached the connection
+  INFO for a clean close by TrueNAS (code 1000, or 1001 "going away"), DEBUG when the client detached the connection
   itself (`close()`, or a failed call or timeout that closed it). Any other close, including an
   abrupt one without a close frame, stays a WARNING.
 - Internal typing: `mypy src` is clean (49 errors before). No behaviour change beyond the fixes above.

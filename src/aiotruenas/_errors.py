@@ -44,7 +44,11 @@ def _status_code(exc: BaseException) -> int | None:
 
 
 def _classify_gaierror(exc: socket.gaierror) -> TrueNASConnectionError | None:
-    """Map a DNS resolution failure: permanent (unknown host) or temporary."""
+    """Map a DNS resolution failure: permanent (unknown host) or temporary.
+
+    Only the two codes named here are mapped. Other ``gaierror`` codes (e.g.
+    ``EAI_FAIL``, ``EAI_SYSTEM``) deliberately stay ``TrueNASUnknownError``.
+    """
     if exc.errno in {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None)}:
         return TrueNASHostUnknownError(str(exc))
     if exc.errno == socket.EAI_AGAIN:

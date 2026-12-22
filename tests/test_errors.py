@@ -37,10 +37,8 @@ def test_temporary_dns_failure_is_a_connection_error_not_an_unknown_host() -> No
     error = classify_connect_exception(
         socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
     )
-    assert isinstance(error, TrueNASTemporaryDnsError)
     assert isinstance(error, TrueNASConnectionError)
     assert not isinstance(error, TrueNASHostUnknownError)
-    assert not isinstance(error, TrueNASUnknownError)
 
 
 class _FakeResponse:
@@ -70,6 +68,10 @@ class _FakeInvalidStatus(InvalidStatus):
         (
             socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"),
             TrueNASTemporaryDnsError,
+        ),
+        (
+            socket.gaierror(socket.EAI_FAIL, "Non-recoverable failure"),
+            TrueNASUnknownError,
         ),
         (
             ConnectionRefusedError(errno.ECONNREFUSED, "refused"),

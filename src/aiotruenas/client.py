@@ -313,6 +313,17 @@ def _url_host(host: str) -> str:
     return host if bracketed else f"[{host}]"
 
 
+def _is_clean_server_close(exc: BaseException) -> bool:
+    """Whether the server closed normally: 1000, or 1001 (going away, a reboot)."""
+    if isinstance(exc, ConnectionClosedOK):
+        return True
+    return (
+        isinstance(exc, ConnectionClosed)
+        and exc.rcvd is not None
+        and exc.rcvd.code == CloseCode.GOING_AWAY
+    )
+
+
 def _close_detail(exc: BaseException) -> str | None:
     """Return what a closed connection says about why: a code name or the reason.
 
@@ -716,7 +727,7 @@ class TrueNASClient:
         """
         if ws is not self._ws:
             level = logging.DEBUG
-        elif isinstance(exc, ConnectionClosedOK):
+        elif _is_clean_server_close(exc):
             level = logging.INFO
         else:
             level = logging.WARNING
@@ -1002,6 +1013,9 @@ class TrueNASClient:
             async with self._lock:
                 ws = self._ws
                 if ws is None:
+                    # Already lost: an explicit close() still makes the client
+                    # "closed by the client", so later calls get the bare error.
+                    self._connection_lost = False
                     return
                 reader_task = self._detach_connection_locked(
                     _CLOSED_BY_CLIENT, by_client=True
