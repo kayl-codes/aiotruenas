@@ -3605,6 +3605,8 @@ async def test_call_after_server_disconnect_raises_closed_error() -> None:
         ) as exc_info:
             await client.call("system.info")
         assert exc_info.value.phase == "call"
+        # The reason of the lost socket (the server's close) is in the message.
+        assert "received 1000" in str(exc_info.value)
 
 
 async def test_call_after_timeout_close_raises_closed_error() -> None:
@@ -3618,7 +3620,7 @@ async def test_call_after_timeout_close_raises_closed_error() -> None:
             await client.call("system.info", timeout=0.2)
         await _wait_until_lost(client)
 
-        with pytest.raises(TrueNASConnectionClosedError, match="connection lost"):
+        with pytest.raises(TrueNASConnectionClosedError, match="timed out"):
             await client.call("system.info")
 
 
@@ -3662,7 +3664,7 @@ async def test_close_after_a_lost_socket_makes_the_next_call_bare() -> None:
         await client.connect()
         await server.close_connection()
         await _wait_until_lost(client)
-        assert client._connection_lost
+        assert client._lost_reason is not None
 
         await client.close()
         with pytest.raises(TrueNASConnectionError, match="not connected") as exc_info:
@@ -3705,13 +3707,16 @@ async def test_server_close_on_a_live_connection_is_logged_at_info(caplog) -> No
     assert [r.levelno for r in records] == [logging.INFO]
 
 
-async def test_going_away_close_is_logged_at_info() -> None:
+async def test_going_away_close_is_logged_at_info(caplog) -> None:
     """1001 (going away, e.g. a reboot) is a clean close too."""
     error = ConnectionClosedError(Close(1001, "reboot"), None)
     ws = cast(ClientConnection, _ClosedWebSocket(error))
-    message, cause = await _client_on(ws)._receive_message(ws)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        message, cause = await _client_on(ws)._receive_message(ws)
     assert message is None
     assert cause is error
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.INFO]
 
 
 async def test_error_on_a_detached_socket_is_logged_at_debug(caplog) -> None:

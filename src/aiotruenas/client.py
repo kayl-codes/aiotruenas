@@ -405,10 +405,10 @@ class TrueNASClient:
 
         self._ssl_context: ssl.SSLContext | None = None
         self._ws: ClientConnection | None = None
-        # True once the socket was lost without close() (server close, read
-        # error, failed call); calls made while disconnected then report a
-        # closed connection instead of "not connected".
-        self._connection_lost = False
+        # Why the socket was lost without close() (server close, read error,
+        # failed call), or None. While set, calls made while disconnected report
+        # a closed connection with this reason instead of "not connected".
+        self._lost_reason: str | None = None
         self._lock = asyncio.Lock()
         self._next_id_value = 1
         self._pending_calls: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -858,11 +858,11 @@ class TrueNASClient:
 
         Fails every pending call with ``message`` and ends every subscription.
         ``by_client`` is True only for :meth:`close`; any other detach counts as
-        a lost connection (see ``_connection_lost``).
+        a lost connection (see ``_lost_reason``).
         Caller must already hold ``self._lock``.
         """
         self._ws = None
-        self._connection_lost = not by_client
+        self._lost_reason = None if by_client else (message or "connection lost")
         self._private_methods_ws = None
         reader_task = self._reader_task
         self._reader_task = None
@@ -1015,7 +1015,7 @@ class TrueNASClient:
                 if ws is None:
                     # Already lost: an explicit close() still makes the client
                     # "closed by the client", so later calls get the bare error.
-                    self._connection_lost = False
+                    self._lost_reason = None
                     return
                 reader_task = self._detach_connection_locked(
                     _CLOSED_BY_CLIENT, by_client=True
@@ -1152,9 +1152,10 @@ class TrueNASClient:
         ``"call"``); one that was never connected, or closed it itself, keeps
         the plain "not connected" error.
         """
-        if self._connection_lost:
+        if self._lost_reason is not None:
             return _ConnectionLostBeforeCallError(
-                f"connection lost before {method!r} was sent; call connect() first"
+                f"connection lost before {method!r} was sent: {self._lost_reason}; "
+                "call connect() first"
             )
         return TrueNASConnectionError("not connected; call connect() first")
 
