@@ -4819,6 +4819,24 @@ async def test_get_update_resets_to_no_update_pending_on_malformed_response() ->
     assert result["update_state"] == "IDLE"
 
 
+@pytest.mark.parametrize("status", ["bogus", ["x"], 1])
+async def test_get_update_resets_to_no_update_pending_on_non_dict_status(
+    status: object,
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={"update.status": {"status": status}},
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            result = await state.get_update()
+
+    assert result["update_available"] is False
+    assert result["update_state"] == "IDLE"
+    assert result["update_version"] == "up-to-date"
+
+
 _DISK_SDA = {
     "name": "sda",
     "devname": "sda",
@@ -6401,6 +6419,42 @@ async def test_get_systeminfo_detects_virtual_with_whitespace_padded_fields() ->
             "system.info": {
                 "system_manufacturer": "  QEMU  ",
                 "system_product": "",
+            }
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            await state.get_systeminfo()
+            assert state._is_virtual is True
+
+
+async def test_get_systeminfo_detects_virtual_with_whitespace_padded_product() -> None:
+    """The product is stripped before the exact-match check, like the manufacturer."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "system.info": {
+                "system_manufacturer": "",
+                "system_product": "  VirtualBox  ",
+            }
+        },
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            await state.get_systeminfo()
+            assert state._is_virtual is True
+
+
+async def test_get_systeminfo_detects_virtual_with_non_string_manufacturer() -> None:
+    """A malformed manufacturer must not raise or hide a VM product."""
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY,
+        responses={
+            "system.info": {
+                "system_manufacturer": ["QEMU"],
+                "system_product": "Virtual Machine",
             }
         },
     ) as server:
