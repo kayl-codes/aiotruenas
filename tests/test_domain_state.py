@@ -4837,6 +4837,118 @@ async def test_get_update_resets_to_no_update_pending_on_non_dict_status(
     assert result["update_version"] == "up-to-date"
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        {"status": None},
+        {"status": "bogus"},
+        {"status": {"new_version": "bogus"}},
+        {"status": {"new_version": ["x"]}},
+        {"status": {"new_version": 0}},
+    ],
+)
+async def test_get_update_warns_once_on_unusable_response_and_logs_recovery(
+    response: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unusable reply still resets to "no update pending", but is warned about
+    once per outage (not on every poll) and the recovery is logged at debug.
+    """
+    good = {"status": {"new_version": {"version": "25.10.1", "manifest": {}}}}
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"update.status": response}
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.DEBUG, logger="aiotruenas.domain.state"):
+                first = await state.get_update()
+                await state.get_update()
+                server.responses["update.status"] = good
+                recovered = await state.get_update()
+                # A new outage after the recovery warns again.
+                server.responses["update.status"] = response
+                await state.get_update()
+
+    assert first["update_available"] is False
+    assert recovered["update_available"] is True
+    records = [r for r in caplog.records if r.name == "aiotruenas.domain.state"]
+    warnings = [r for r in records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    assert all("update.status" in w.getMessage() for w in warnings)
+    recoveries = [
+        r
+        for r in records
+        if r.levelno == logging.DEBUG
+        and "'update.status' response recovered" in r.getMessage()
+    ]
+    assert len(recoveries) == 1
+
+
+async def test_get_update_warning_carries_the_offending_reply(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"update.status": {"status": "bogus-marker"}}
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.WARNING, logger="aiotruenas.domain.state"):
+                await state.get_update()
+
+    warnings = [r for r in caplog.records if r.name == "aiotruenas.domain.state"]
+    assert len(warnings) == 1
+    assert "'bogus-marker'" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"status": {"state": "IDLE"}},
+        {"status": {"new_version": None}},
+        {"status": {"new_version": {"version": "25.10.1"}}},
+    ],
+)
+async def test_get_update_does_not_warn_on_a_well_formed_response(
+    response: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"update.status": response}
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            with caplog.at_level(logging.WARNING, logger="aiotruenas.domain.state"):
+                await state.get_update()
+
+    assert not [
+        r
+        for r in caplog.records
+        if r.name == "aiotruenas.domain.state" and r.levelno >= logging.WARNING
+    ]
+    assert not [r for r in caplog.records if "recovered" in r.getMessage()]
+
+
+@pytest.mark.parametrize("service", [["a"], {"a": 1}, None, 5])
+async def test_get_service_survives_a_non_string_service_id(service: object) -> None:
+    """An unhashable ``service`` must not raise TypeError in the display-name lookup."""
+    raw_services = [
+        {"id": 1, "service": service, "name": "", "state": "RUNNING"},
+        {"id": 2, "service": "cifs", "name": "", "state": "STOPPED"},
+    ]
+    async with FakeTrueNASServer(
+        valid_api_key=API_KEY, responses={"service.query": raw_services}
+    ) as server:
+        async with make_client(server) as client:
+            await client.connect()
+            state = TrueNASState(client)
+            result = await state.get_service()
+
+    assert result[1]["display_name"] == "unknown"
+    assert result[2]["display_name"] == "SMB"
+
+
 _DISK_SDA = {
     "name": "sda",
     "devname": "sda",
