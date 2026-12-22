@@ -2315,6 +2315,10 @@ class TrueNASState:
         reporting a phantom update; progress-tracking of a running install
         job is left to the caller via the generic ``call(..., job=True)``
         polling (``core.get_jobs``), not TrueNAS normalization.
+
+        An unusable reply (not a dict, or ``status`` / ``new_version`` of the
+        wrong shape) is logged once per outage; a missing ``new_version`` is the
+        normal "no update" answer and is not logged.
         """
         async with self._lock:
             raw = await self._client.call("update.status")
