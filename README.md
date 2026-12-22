@@ -57,6 +57,10 @@ Connection and protocol failures are raised as typed exceptions (see `aiotruenas
 rather than returned as an error code/string, so callers can `except TrueNASAuthenticationError`,
 `except TrueNASConnectionError`, etc.
 
+A DNS resolver outage (a temporary failure) raises `TrueNASTemporaryDnsError`, a
+`TrueNASConnectionError` subclass, so the caller can retry; a host name that does not resolve raises
+`TrueNASHostUnknownError`.
+
 ### Login
 
 Pass the TrueNAS user that owns the API key as `username` to log in with `auth.login_ex`
