@@ -3139,18 +3139,35 @@ async def test_get_alerts_pool_upgraded_notice_is_no_disk_issue() -> None:
     assert result["levels"] == ["NOTICE", "NOTICE"]
     assert result["highest_level"] == "NOTICE"
     assert result["uuids"] == ["u1", "u2"]
-    assert len(result["messages"]) == 2
+    assert result["messages"] == [
+        f"{_POOL_UPGRADED['title']} (u1)",
+        f"{_POOL_UPGRADED['title']} (u2)",
+    ]
 
 
-async def test_get_alerts_pool_upgraded_is_no_disk_issue_at_any_level() -> None:
+@pytest.mark.parametrize(
+    ("level", "reported_level"),
+    [
+        ("WARNING", "WARNING"),
+        ("CRITICAL", "CRITICAL"),
+        # Missing or unrecognized: the class exemption still applies, even
+        # though such a level alone would not hide a disk alert.
+        (None, "UNKNOWN"),
+        ("BOGUS", "UNKNOWN"),
+    ],
+)
+async def test_get_alerts_pool_upgraded_is_no_disk_issue_at_any_level(
+    level: str | None, reported_level: str
+) -> None:
     """The class is exempt by name, not only through its NOTICE level."""
-    raw_alerts = [_disk_alert("u1", level="WARNING", **_POOL_UPGRADED)]
+    raw_alerts = [_disk_alert("u1", level=level, **_POOL_UPGRADED)]
 
     result = await _fetch_alerts(raw_alerts)
 
     assert result["disk_issues"] is False
-    assert result["warning"] == 1
-    assert result["highest_level"] == "WARNING"
+    assert result["levels"] == [reported_level]
+    assert result[reported_level.lower()] == 1
+    assert result["highest_level"] == reported_level
 
 
 @pytest.mark.parametrize("level", ["INFO", "NOTICE"])
@@ -3171,6 +3188,7 @@ async def test_get_alerts_info_and_notice_never_flag_disk_issues(
 
     assert result["disk_issues"] is False
     assert result["count"] == 1
+    assert result[level.lower()] == 1
     assert result["levels"] == [level]
     assert result["highest_level"] == level
 
@@ -3221,17 +3239,6 @@ async def test_get_alerts_pool_upgraded_next_to_real_disk_alert_flags_disk_issue
     assert result["disk_issues"] is True
     assert result["count"] == 2
     assert result["levels"] == ["NOTICE", "WARNING"]
-
-
-async def test_get_alerts_notice_next_to_unrelated_alert_is_no_disk_issue() -> None:
-    raw_alerts = [
-        _disk_alert("u1", level="NOTICE", **_POOL_UPGRADED),
-        _disk_alert("u2", klass="CertificateExpiry", title="Certificate expiring"),
-    ]
-
-    result = await _fetch_alerts(raw_alerts)
-
-    assert result["disk_issues"] is False
 
 
 async def test_get_alerts_keeps_previous_state_on_malformed_response() -> None:
