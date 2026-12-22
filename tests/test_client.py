@@ -3605,6 +3605,8 @@ async def test_call_after_server_disconnect_raises_closed_error() -> None:
         ) as exc_info:
             await client.call("system.info")
         assert exc_info.value.phase == "call"
+        # The reason of the lost socket (the server's close) is in the message.
+        assert "received 1000" in str(exc_info.value)
 
 
 async def test_call_after_timeout_close_raises_closed_error() -> None:
@@ -3618,7 +3620,7 @@ async def test_call_after_timeout_close_raises_closed_error() -> None:
             await client.call("system.info", timeout=0.2)
         await _wait_until_lost(client)
 
-        with pytest.raises(TrueNASConnectionClosedError, match="connection lost"):
+        with pytest.raises(TrueNASConnectionClosedError, match="timed out"):
             await client.call("system.info")
 
 
@@ -3662,7 +3664,7 @@ async def test_close_after_a_lost_socket_makes_the_next_call_bare() -> None:
         await client.connect()
         await server.close_connection()
         await _wait_until_lost(client)
-        assert client._connection_lost
+        assert client._lost_reason is not None
 
         await client.close()
         with pytest.raises(TrueNASConnectionError, match="not connected") as exc_info:
