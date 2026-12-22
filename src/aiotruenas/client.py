@@ -10,7 +10,7 @@ import logging
 import ssl
 import unicodedata
 from collections.abc import Callable
-from typing import Any, Self
+from typing import Any, Self, TypeIs
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
@@ -681,7 +681,7 @@ class TrueNASClient:
     @staticmethod
     async def _receive_message(
         ws: ClientConnection,
-    ) -> tuple[str | None, BaseException | None]:
+    ) -> tuple[str | bytes | None, BaseException | None]:
         """Receive one raw websocket message.
 
         Returns (message, None) on success or (None, cause) on any transport
@@ -705,14 +705,17 @@ class TrueNASClient:
             return None, exc
 
     @staticmethod
-    def _parse_message(message: str) -> dict[str, Any] | None:
+    def _parse_message(message: str | bytes) -> dict[str, Any] | None:
         """Decode a raw websocket message into a JSON dict, or None on failure."""
+        # A binary frame arrives as ``bytes``; invalid UTF-8 in it raises
+        # UnicodeDecodeError rather than JSONDecodeError, and must be skipped
+        # like any other undecodable frame instead of ending the connection.
         try:
             candidate = json.loads(message)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             _LOGGER.exception(
-                "Failed to decode JSON message from TrueNAS websocket: %r",
-                message,
+                "Failed to decode JSON message from TrueNAS websocket: %s",
+                LazyRepr(message),
             )
             return None
         return candidate if isinstance(candidate, dict) else None
@@ -1432,7 +1435,7 @@ class TrueNASClient:
 
             events.append(envelope)
 
-    def _is_queue_terminator(self, envelope: object) -> bool:
+    def _is_queue_terminator(self, envelope: object) -> TypeIs[_SubscriptionTerminator]:
         """Return True if ``envelope`` is the internal queue terminator sentinel."""
         return envelope is SUBSCRIPTION_TERMINATOR
 

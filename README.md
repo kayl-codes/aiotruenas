@@ -196,6 +196,10 @@ flat dict of scalar/aggregate readings (e.g. `{"battery_charge": 80.0, ...}`,
 role; it enables private methods on the client first. If TrueNAS refuses the call with `EACCES`, it
 logs that once at INFO and stops querying for the lifetime of the `TrueNASState` object; the
 count then stays at its last value (or the initial `0`) and `"smb"` stays in `stale_endpoints`.
+`get_update()` does not carry a cached value over: a reply that is not a dict, or whose `status` or
+`new_version` has the wrong shape, resets it to "no update pending" (like a reply without a new
+version) and logs one WARNING per outage, so `"update"` is not in `stale_endpoints`; a recovered
+reply is logged at DEBUG.
 `get_systemstats()` enriches that same flat `ds["system_info"]` dict (CPU/load/memory/ARC-size)
 and, as a side effect, `ds["interface"][id]["rx"/"tx"]` (interface throughput) rather than
 returning its own endpoint. Its underlying netdata graph queries are best-effort: a failed graph

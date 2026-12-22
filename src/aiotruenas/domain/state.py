@@ -210,6 +210,13 @@ _VIRTUAL_DETECT_WARNING = (
 )
 _VIRTUAL_DETECT_RECOVERED = "Virtualization status detection recovered"
 _KEY_DETECT_VERSION = "detect_version"
+# get_update() resets to "no update pending" on an unusable 'update.status'
+# reply instead of carrying a cached value over, so this key is only a
+# once-per-outage warning, not a stale signal (see _NON_ENDPOINT_FALLBACK_KEYS).
+_KEY_UPDATE_STATUS = "update_status"
+_UPDATE_STATUS_WARNING = (
+    "Unusable 'update.status' response, reporting no update pending: %s"
+)
 _KEY_INTERFACE_THROUGHPUT = "interface_throughput"
 # Shared between _detect_version() and get_systeminfo(), the two call sites
 # that populate self._version from the same 'system.info' 'version' field --
@@ -344,6 +351,7 @@ _NON_ENDPOINT_FALLBACK_KEYS: frozenset[str] = frozenset(
         _KEY_INTERFACE_THROUGHPUT,
         _KEY_DETECT_VIRTUAL,
         _KEY_DETECT_VERSION,
+        _KEY_UPDATE_STATUS,
     }
 )
 _NON_ENDPOINT_FALLBACK_KEY_PREFIXES: frozenset[str] = frozenset(
@@ -1595,8 +1603,13 @@ class TrueNASState:
                 vals["running"] = vals["state"] == "RUNNING"
                 name = vals.get("name")
                 if not name or name == "unknown":
-                    name = _SERVICE_DISPLAY_NAMES.get(
-                        vals.get("service"), vals.get("service", "unknown")
+                    service = vals.get("service", "unknown")
+                    # A non-string service (None, list, dict) is malformed;
+                    # an unhashable one would raise TypeError in the lookup.
+                    name = (
+                        _SERVICE_DISPLAY_NAMES.get(service, service)
+                        if isinstance(service, str)
+                        else "unknown"
                     )
                 vals["display_name"] = name
             return self._ds["service"]
@@ -1792,8 +1805,8 @@ class TrueNASState:
         product_usable = isinstance(product, str) and product.strip()
         if manufacturer_usable or product_usable:
             self._is_virtual = _is_virtual_machine(
-                manufacturer.strip() if manufacturer_usable else manufacturer,
-                product.strip() if product_usable else product,
+                manufacturer.strip() if isinstance(manufacturer, str) else manufacturer,
+                product.strip() if isinstance(product, str) else product,
             )
             self._note_fallback_outcome(
                 _KEY_DETECT_VIRTUAL, failed=False, recovered=_VIRTUAL_DETECT_RECOVERED
@@ -2302,12 +2315,26 @@ class TrueNASState:
         reporting a phantom update; progress-tracking of a running install
         job is left to the caller via the generic ``call(..., job=True)``
         polling (``core.get_jobs``), not TrueNAS normalization.
+
+        An unusable reply (not a dict, or ``status`` / ``new_version`` of the
+        wrong shape) is logged once per outage; a missing ``new_version`` is the
+        normal "no update" answer and is not logged.
         """
         async with self._lock:
             raw = await self._client.call("update.status")
-            status = raw.get("status") if isinstance(raw, dict) else None
-            new_version = (
-                status.get("new_version") if isinstance(status, dict) else None
+            raw_status = raw.get("status") if isinstance(raw, dict) else None
+            status = raw_status if isinstance(raw_status, dict) else {}
+            new_version = status.get("new_version")
+            # A missing ``new_version`` is the normal "no update" answer; a
+            # reply or ``status`` of the wrong shape is not, so it is warned
+            # about (once per outage) before the same reset happens.
+            self._note_fallback_outcome(
+                _KEY_UPDATE_STATUS,
+                failed=not isinstance(raw_status, dict)
+                or not (new_version is None or isinstance(new_version, dict)),
+                warning=_UPDATE_STATUS_WARNING,
+                recovered="'update.status' response recovered",
+                reason=raw,
             )
             if not isinstance(new_version, dict) or not new_version.get("version"):
                 self._ds["update"] = self._no_update_pending()

@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from typing import Any
+from typing import Any, TypeGuard
 
 
 def _stat_name_similar(a: str, b: str) -> bool:
@@ -75,7 +75,7 @@ def _to_int(value: Any, default: int = 0) -> int:
     return default if parsed is None else parsed
 
 
-def _is_finite_number(value: Any) -> bool:
+def _is_finite_number(value: Any) -> TypeGuard[int | float]:
     """Return True if value is a real, finite int/float usable in float arithmetic.
 
     Excludes ``bool`` (see ``_as_int``), non-finite floats (``nan``, ``inf``,

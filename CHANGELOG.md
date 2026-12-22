@@ -17,6 +17,17 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   Because of the level rule, the `ZpoolCapacityNotice` alert (pool above 85 % full, `NOTICE`, as
   defined in the TrueNAS middleware's `alert/source/zpool_capacity.py`) no longer sets
   `disk_issues` either; its 90 % (`WARNING`) and 95 % (`CRITICAL`) counterparts still do.
+- A binary websocket frame with invalid UTF-8 is now skipped like any other undecodable frame
+  instead of ending the read loop and closing the connection with an "unexpected error".
+- `TrueNASState.get_update()` logs one WARNING per outage when `update.status` returns an
+  unusable reply (not a dict, or a `status` / `new_version` of the wrong shape), and one DEBUG
+  line on recovery. The result is unchanged: it still resets to "no update pending".
+- `TrueNASState.get_service()` no longer raises `TypeError` for a service entry whose `service`
+  field is not a string; its display name becomes `"unknown"`.
+
+### Changed
+
+- Internal typing: `mypy src` is clean (49 errors before). No behaviour change beyond the fixes above.
 
 ## [1.11.0] - 2026-12-08
 

@@ -3509,3 +3509,64 @@ async def test_job_id_message_quotes_a_normal_value() -> None:
     with pytest.raises(TrueNASMalformedResponseError) as excinfo:
         await client._wait_for_job("7")
     assert str(excinfo.value) == "job=True expected an integer job id, got '7'"
+
+
+@pytest.mark.parametrize(
+    ("frame", "expected"),
+    [
+        ('{"id": 1, "result": 2}', {"id": 1, "result": 2}),
+        (b'{"id": 1, "result": 2}', {"id": 1, "result": 2}),
+        ("[1, 2]", None),
+        (b"[1, 2]", None),
+    ],
+)
+def test_parse_message_decodes_text_and_binary_frames(
+    frame: str | bytes, expected: dict | None
+) -> None:
+    assert TrueNASClient._parse_message(frame) == expected
+
+
+async def test_read_loop_keeps_running_after_an_undecodable_frame(
+    monkeypatch,
+) -> None:
+    """An undecodable binary frame is skipped; later frames are still routed."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        client = make_client(server)
+        cause = ConnectionError("gone")
+        frames = iter(
+            [(b"\x80", None), (b'{"id": 7, "result": 1}', None), (None, cause)]
+        )
+        routed: list[dict] = []
+        torn_down: list[BaseException | None] = []
+
+        async def fake_receive(_ws):
+            return next(frames)
+
+        async def fake_route(_ws, candidate):
+            routed.append(candidate)
+
+        async def fake_teardown(_ws, cause=None):
+            torn_down.append(cause)
+
+        monkeypatch.setattr(client, "_receive_message", fake_receive)
+        monkeypatch.setattr(client, "_route_message", fake_route)
+        monkeypatch.setattr(client, "_teardown_connection", fake_teardown)
+
+        await client._read_loop(cast(ClientConnection, object()))
+
+    assert routed == [{"id": 7, "result": 1}]
+    assert torn_down == [cause]
+
+
+@pytest.mark.parametrize("frame", ["not json", b"not json", b"\x80", b'{"a": "\xff"}'])
+def test_parse_message_skips_an_undecodable_frame(
+    frame: str | bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A binary frame with invalid UTF-8 must be skipped, not raise.
+
+    ``json.loads`` raises ``UnicodeDecodeError`` for it, which the read loop
+    would otherwise treat as an unexpected error and close the connection.
+    """
+    with caplog.at_level(logging.ERROR, logger="aiotruenas.client"):
+        assert TrueNASClient._parse_message(frame) is None
+    assert "Failed to decode JSON message" in caplog.text
