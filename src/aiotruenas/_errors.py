@@ -24,6 +24,7 @@ from .exceptions import (
     TrueNASHostUnknownError,
     TrueNASHttpSchemeError,
     TrueNASProxyInterceptedError,
+    TrueNASTemporaryDnsError,
     TrueNASUnknownError,
     TrueNASUnsupportedTlsVersionError,
     TrueNASWebSocketUnsupportedError,
@@ -42,14 +43,25 @@ def _status_code(exc: BaseException) -> int | None:
     return exc.response.status_code if isinstance(exc, InvalidStatus) else None
 
 
+def _classify_gaierror(exc: socket.gaierror) -> TrueNASConnectionError | None:
+    """Map a DNS resolution failure: permanent (unknown host) or temporary.
+
+    Only the two codes named here are mapped. Other ``gaierror`` codes (e.g.
+    ``EAI_FAIL``, ``EAI_SYSTEM``) deliberately stay ``TrueNASUnknownError``.
+    """
+    if exc.errno in {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None)}:
+        return TrueNASHostUnknownError(str(exc))
+    if exc.errno == socket.EAI_AGAIN:
+        return TrueNASTemporaryDnsError(str(exc))
+    return None
+
+
 def _classify_by_type(exc: Exception) -> TrueNASConnectionError | None:
     if isinstance(exc, ssl.SSLCertVerificationError):
         return TrueNASCertificateVerificationError(str(exc))
 
     if isinstance(exc, socket.gaierror):
-        if exc.errno in {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None)}:
-            return TrueNASHostUnknownError(str(exc))
-        return None
+        return _classify_gaierror(exc)
 
     if isinstance(exc, ConnectionRefusedError):
         return TrueNASConnectionRefusedError(str(exc))

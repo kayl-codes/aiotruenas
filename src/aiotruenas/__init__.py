@@ -17,6 +17,7 @@ from .exceptions import (
     TrueNASHttpSchemeError,
     TrueNASMalformedResponseError,
     TrueNASProxyInterceptedError,
+    TrueNASTemporaryDnsError,
     TrueNASTimeoutError,
     TrueNASUnknownError,
     TrueNASUnsupportedTlsVersionError,
@@ -25,7 +26,7 @@ from .exceptions import (
 from .models import InterfaceTraffic, NetworkInterface, SystemInfo, SystemStats
 from .system import TrueNASSystem
 
-__version__ = "1.11.0"
+__version__ = "1.11.1"
 
 __all__ = [
     "DEFAULT_QUERY_TIMEOUT",
@@ -43,6 +44,7 @@ __all__ = [
     "TrueNASUnsupportedTlsVersionError",
     "TrueNASWebSocketUnsupportedError",
     "TrueNASHostUnknownError",
+    "TrueNASTemporaryDnsError",
     "TrueNASConnectionRefusedError",
     "TrueNASProxyInterceptedError",
     "TrueNASEndpointNotFoundError",
