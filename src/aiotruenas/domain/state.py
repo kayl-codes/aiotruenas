@@ -485,6 +485,14 @@ _ALERT_LEVEL_RANK = {level: rank for rank, level in enumerate(_ALERT_LEVELS)}
 #: level -- keeping highest_level non-None whenever count > 0.
 _ALERT_LEVEL_UNKNOWN = "UNKNOWN"
 _DISK_ALERT_TERMS = ("disk", "pool", "smart")
+#: Alerts at these levels never set ``disk_issues``: they are notices, not
+#: faults. An unrecognized or missing level is _ALERT_LEVEL_UNKNOWN, which is
+#: not in this set, so such an alert keeps counting (conservative).
+_DISK_ISSUE_QUIET_LEVELS = frozenset({"INFO", "NOTICE"})
+#: Alert classes (``klass``) that never set ``disk_issues`` at any level.
+#: TrueNAS raises PoolUpgraded (NOTICE) per pool when new ZFS feature flags are
+#: available, e.g. after an upgrade; the pool itself is healthy.
+_DISK_ISSUE_IGNORED_KLASSES = frozenset({"PoolUpgraded"})
 #: SHA-256 digest of the repr() of every unrecognized alert level already
 #: warned about in this process, so a new TrueNAS level is reported once
 #: instead of on every poll. Keyed by the full repr() (the raw value may be
@@ -548,9 +556,19 @@ def _alert_level(alert: dict[str, Any]) -> str:
     return _ALERT_LEVEL_UNKNOWN
 
 
-def _is_disk_alert(alert: dict[str, Any]) -> bool:
-    """Heuristic: does the alert's klass/title mention disk/pool/smart?"""
-    klass = str(alert.get("klass", "")).lower()
+def _is_disk_alert(alert: dict[str, Any], level: str) -> bool:
+    """Heuristic: is this an alert about a disk/pool problem?
+
+    ``level`` is the alert's ``_alert_level()``. INFO and NOTICE alerts and
+    the classes in _DISK_ISSUE_IGNORED_KLASSES are no problem; for the rest,
+    the klass or title must mention disk/pool/smart.
+    """
+    if level in _DISK_ISSUE_QUIET_LEVELS:
+        return False
+    klass = str(alert.get("klass", ""))
+    if klass in _DISK_ISSUE_IGNORED_KLASSES:
+        return False
+    klass = klass.lower()
     title = str(alert.get("title", "")).lower()
     return any(term in klass or term in title for term in _DISK_ALERT_TERMS)
 
@@ -569,7 +587,10 @@ def _aggregate_alerts(active: list[dict[str, Any]]) -> _AlertsMap:
     # Includes "unknown", so the per-level counters always sum to "count".
     for level in (*_ALERT_LEVELS, _ALERT_LEVEL_UNKNOWN):
         result[level.lower()] = levels.count(level)
-    result["disk_issues"] = any(_is_disk_alert(alert) for alert in active)
+    result["disk_issues"] = any(
+        _is_disk_alert(alert, level)
+        for alert, level in zip(active, levels, strict=True)
+    )
     result["uuids"] = [alert.get("uuid") for alert in active]
     result["levels"] = levels
     result["highest_level"] = max(
@@ -2108,7 +2129,11 @@ class TrueNASState:
         alerts; a missing/unknown level reads as ``"UNKNOWN"`` and ranks
         below every known level), and ``disk_issues`` is a heuristic match
         on ``klass``/``title`` substrings (disk/pool/smart) flagging
-        disk-related alerts specifically.
+        disk-related alerts specifically. ``INFO`` and ``NOTICE`` alerts
+        and the ``PoolUpgraded`` class never set it (a pool with new ZFS
+        feature flags available is healthy); a missing or unknown level
+        still does. Only ``disk_issues`` is affected: ``count``, ``messages``
+        and the level fields include those alerts.
         """
         async with self._lock:
             raw = await self._client.call("alert.list")

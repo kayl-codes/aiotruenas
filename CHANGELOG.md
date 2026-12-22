@@ -5,6 +5,18 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
 
 ## [Unreleased]
 
+### Fixed
+
+- `TrueNASState.get_alerts()` no longer sets `disk_issues` for a healthy system that only has
+  notices (kayl-codes/homeassistant-truenas#267). After an upgrade to TrueNAS 27, each pool gets
+  a `PoolUpgraded` alert (level `NOTICE`, "new ZFS feature flags are available"), which matched
+  the `pool` heuristic. Alerts of level `INFO` and `NOTICE`, and the `PoolUpgraded` class at any
+  level, no longer count; from `WARNING` up the existing heuristic applies. An alert with a missing
+  or unknown level still counts, so a possible problem is not hidden. Only `disk_issues` changes:
+  `count`, `messages`, `levels`, `highest_level` and the per-level counters are as before.
+  Because of the level rule, the `ZpoolCapacityNotice` alert (pool above 85 % full, `NOTICE`) no
+  longer sets `disk_issues` either; the 90 % (`WARNING`) and 95 % (`CRITICAL`) alerts still do.
+
 ## [1.11.0] - 2026-12-08
 
 ### Added
