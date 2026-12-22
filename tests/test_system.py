@@ -29,6 +29,7 @@ from aiotruenas import (
     TrueNASSystem,
 )
 from aiotruenas import system as system_module
+from aiotruenas.exceptions import _ConnectionLostBeforeCallError
 
 API_KEY = "1-valid-key"
 NETDATA = "reporting.netdata_graph"
@@ -1642,3 +1643,16 @@ async def test_malformed_graph_message_cuts_the_quoted_value(payload: Any) -> No
     message = str(excinfo.value)
     assert "x" * 100 in message
     assert "x" * 300 not in message
+
+
+def test_primary_error_keeps_the_timeout_over_a_lost_socket_symptom() -> None:
+    """A call started after the socket was lost fails as a symptom of the close.
+
+    The timeout that closed the socket stays the root cause, whichever graph
+    call came first in the list.
+    """
+    symptom = _ConnectionLostBeforeCallError(
+        "connection lost before 'graph' was sent; call connect() first"
+    )
+    root = TrueNASCallTimeoutError("timed out while waiting for response")
+    assert system_module._primary_error([("a", symptom), ("b", root)]) is root

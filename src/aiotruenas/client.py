@@ -13,7 +13,11 @@ from collections.abc import Callable
 from typing import Any, Self, TypeIs
 
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed, WebSocketException
+from websockets.exceptions import (
+    ConnectionClosed,
+    ConnectionClosedOK,
+    WebSocketException,
+)
 from websockets.frames import CloseCode, Frame
 from websockets.protocol import State
 
@@ -33,6 +37,7 @@ from .exceptions import (
     TrueNASConnectionError,
     TrueNASError,
     TrueNASMalformedResponseError,
+    _ConnectionLostBeforeCallError,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -389,6 +394,10 @@ class TrueNASClient:
 
         self._ssl_context: ssl.SSLContext | None = None
         self._ws: ClientConnection | None = None
+        # True once the socket was lost without close() (server close, read
+        # error, failed call); calls made while disconnected then report a
+        # closed connection instead of "not connected".
+        self._connection_lost = False
         self._lock = asyncio.Lock()
         self._next_id_value = 1
         self._pending_calls: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -678,8 +687,8 @@ class TrueNASClient:
         finally:
             await self._teardown_connection(ws, cause=disconnect_cause)
 
-    @staticmethod
     async def _receive_message(
+        self,
         ws: ClientConnection,
     ) -> tuple[str | bytes | None, BaseException | None]:
         """Receive one raw websocket message.
@@ -690,19 +699,35 @@ class TrueNASClient:
         try:
             return await ws.recv(), None
         except (OSError, WebSocketException) as exc:
-            # The server chooses the close reason, so it is logged as a repr.
-            detail = _close_detail(exc) or str(exc)
-            _LOGGER.warning(
-                "TrueNAS websocket connection closed (%s): %s",
-                exc.__class__.__name__,
-                LazyRepr(detail) if detail else "no reason provided",
-            )
+            self._log_connection_closed(ws, exc)
             return None, exc
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception(
                 "Unexpected error receiving message from TrueNAS websocket"
             )
             return None, exc
+
+    def _log_connection_closed(self, ws: ClientConnection, exc: BaseException) -> None:
+        """Log that ``ws`` closed, at a level that matches how it closed.
+
+        DEBUG when the client already detached ``ws`` (its own :meth:`close`,
+        or a failed call or timeout that closed it), INFO for a clean close by
+        the server (e.g. a TrueNAS reboot), WARNING for anything else.
+        """
+        if ws is not self._ws:
+            level = logging.DEBUG
+        elif isinstance(exc, ConnectionClosedOK):
+            level = logging.INFO
+        else:
+            level = logging.WARNING
+        # The server chooses the close reason, so it is logged as a repr.
+        detail = _close_detail(exc) or str(exc)
+        _LOGGER.log(
+            level,
+            "TrueNAS websocket connection closed (%s): %s",
+            exc.__class__.__name__,
+            LazyRepr(detail) if detail else "no reason provided",
+        )
 
     @staticmethod
     def _parse_message(message: str | bytes) -> dict[str, Any] | None:
@@ -815,13 +840,18 @@ class TrueNASClient:
             message = str(cause) if cause is not None else "connection lost"
             self._detach_connection_locked(message)
 
-    def _detach_connection_locked(self, message: str) -> asyncio.Task[None] | None:
+    def _detach_connection_locked(
+        self, message: str, *, by_client: bool = False
+    ) -> asyncio.Task[None] | None:
         """Clear the current connection's state and return its reader task.
 
         Fails every pending call with ``message`` and ends every subscription.
+        ``by_client`` is True only for :meth:`close`; any other detach counts as
+        a lost connection (see ``_connection_lost``).
         Caller must already hold ``self._lock``.
         """
         self._ws = None
+        self._connection_lost = not by_client
         self._private_methods_ws = None
         reader_task = self._reader_task
         self._reader_task = None
@@ -973,7 +1003,9 @@ class TrueNASClient:
                 ws = self._ws
                 if ws is None:
                     return
-                reader_task = self._detach_connection_locked(_CLOSED_BY_CLIENT)
+                reader_task = self._detach_connection_locked(
+                    _CLOSED_BY_CLIENT, by_client=True
+                )
                 with contextlib.suppress(WebSocketException, OSError):
                     await ws.close()
             if reader_task is not None:
@@ -1099,6 +1131,19 @@ class TrueNASClient:
             return result
         return await self._wait_for_job(result, close_on_timeout=close_on_timeout)
 
+    def _not_connected_error(self, method: str) -> TrueNASConnectionError:
+        """The error for a call made while no connection is open.
+
+        A client that lost its socket reports a closed connection (phase
+        ``"call"``); one that was never connected, or closed it itself, keeps
+        the plain "not connected" error.
+        """
+        if self._connection_lost:
+            return _ConnectionLostBeforeCallError(
+                f"connection lost before {method!r} was sent; call connect() first"
+            )
+        return TrueNASConnectionError("not connected; call connect() first")
+
     async def _call_on_connection(
         self,
         method: str,
@@ -1130,7 +1175,7 @@ class TrueNASClient:
                     f"connection closed before {method!r} was sent", phase="call"
                 )
             if ws is None:
-                raise TrueNASConnectionError("not connected; call connect() first")
+                raise self._not_connected_error(method)
 
             rpc_id = self._next_id()
             # Serialized before the future is registered: params that are not

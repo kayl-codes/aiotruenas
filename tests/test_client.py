@@ -18,7 +18,7 @@ import pytest
 import trustme
 from fake_server import NO_RESULT, FakeTrueNASServer, RawEnvelope
 from websockets.asyncio.client import ClientConnection
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.frames import Close, CloseCode, Frame, Opcode
 from websockets.protocol import State
 from websockets.uri import parse_uri
@@ -3035,6 +3035,13 @@ class _ClosedWebSocket:
         raise self._error
 
 
+def _client_on(ws: _ClosedWebSocket) -> TrueNASClient:
+    """A client whose current connection is ``ws``: its close is unexpected."""
+    client = TrueNASClient("truenas.example", API_KEY)
+    client._ws = cast(ClientConnection, ws)
+    return client
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -3049,7 +3056,7 @@ async def test_close_reason_is_logged_as_one_escaped_line(
 ) -> None:
     ws = cast(ClientConnection, _ClosedWebSocket(error))
     with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
-        message, cause = await TrueNASClient._receive_message(ws)
+        message, cause = await _client_on(ws)._receive_message(ws)
     assert message is None
     assert cause is error
     records = [r for r in caplog.records if "connection closed" in r.getMessage()]
@@ -3060,7 +3067,7 @@ async def test_close_reason_is_logged_as_one_escaped_line(
 async def test_close_without_a_reason_still_says_so(caplog) -> None:
     ws = cast(ClientConnection, _ClosedWebSocket(OSError()))
     with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
-        await TrueNASClient._receive_message(ws)
+        await _client_on(ws)._receive_message(ws)
     records = [r for r in caplog.records if "connection closed" in r.getMessage()]
     assert "no reason provided" in records[0].getMessage()
 
@@ -3102,7 +3109,7 @@ async def test_close_detail_is_logged_without_the_deprecated_attributes(
     with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            await TrueNASClient._receive_message(ws)
+            await _client_on(ws)._receive_message(ws)
     records = [r for r in caplog.records if "connection closed" in r.getMessage()]
     assert [r.levelno for r in records] == [logging.WARNING]
     assert records[0].getMessage().endswith(f": {(detail or str(error))!r}")
@@ -3292,7 +3299,7 @@ async def test_close_without_a_frame_logs_the_close_code_name(caplog) -> None:
     error = ConnectionClosedError(None, None)
     ws = cast(ClientConnection, _ClosedWebSocket(error))
     with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
-        await TrueNASClient._receive_message(ws)
+        await _client_on(ws)._receive_message(ws)
     (record,) = [r for r in caplog.records if "connection closed" in r.getMessage()]
     assert record.levelno == logging.WARNING
     assert record.getMessage().endswith(": 'ABNORMAL_CLOSURE'")
@@ -3570,3 +3577,65 @@ def test_parse_message_skips_an_undecodable_frame(
     with caplog.at_level(logging.ERROR, logger="aiotruenas.client"):
         assert TrueNASClient._parse_message(frame) is None
     assert "Failed to decode JSON message" in caplog.text
+
+
+async def test_call_after_server_disconnect_raises_closed_error() -> None:
+    """A call after the server dropped the socket reports a closed connection.
+
+    The reader clears the socket on disconnect; the call must not fall back to
+    the bare "not connected" error, which a client that never connected gets.
+    """
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        client = make_client(server)
+        await client.connect()
+        await server.close_connection()
+        await asyncio.sleep(0.1)
+        assert client._ws is None
+
+        with pytest.raises(TrueNASConnectionClosedError, match="connection lost") as (
+            exc_info
+        ):
+            await client.call("system.info")
+        assert exc_info.value.phase == "call"
+        assert isinstance(exc_info.value, TrueNASConnectionError)
+
+
+async def test_call_on_a_never_connected_client_keeps_the_bare_error() -> None:
+    client = TrueNASClient("truenas.example", API_KEY)
+    with pytest.raises(TrueNASConnectionError, match="not connected") as exc_info:
+        await client.call("system.info")
+    assert type(exc_info.value) is TrueNASConnectionError
+
+
+async def test_call_after_client_close_keeps_the_bare_error() -> None:
+    """An explicit close() is not a lost connection: the bare error stays."""
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        client = make_client(server)
+        await client.connect()
+        await client.close()
+        with pytest.raises(TrueNASConnectionError, match="not connected") as exc_info:
+            await client.call("system.info")
+        assert type(exc_info.value) is TrueNASConnectionError
+
+
+async def test_client_close_is_logged_at_debug_only(caplog) -> None:
+    async with FakeTrueNASServer(valid_api_key=API_KEY) as server:
+        client = make_client(server)
+        await client.connect()
+        with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+            await client.close()
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.DEBUG]
+
+
+async def test_clean_server_close_is_logged_at_info(caplog) -> None:
+    """A clean close by TrueNAS (e.g. a reboot) is not a warning."""
+    ws = _ClosedWebSocket(ConnectionClosedOK(Close(1000, "bye"), None))
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        message, cause = await _client_on(ws)._receive_message(
+            cast(ClientConnection, ws)
+        )
+    assert message is None
+    assert isinstance(cause, ConnectionClosedOK)
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.INFO]

@@ -129,6 +129,9 @@ of a `TrueNASConnectionClosedError` can carry.
   (`phase="disconnect"`), and every subscription queue ends. A call that fails to send closes the
   connection the same way, and so does one that times out, unless it passed `close_on_timeout=False`
   (see below).
+- A call made after the connection was lost (not by `close()`) raises `TrueNASConnectionClosedError`
+  with `phase="call"`; a client that was never connected, or was closed by `close()`, raises
+  `TrueNASConnectionError` ("not connected").
 - `connect()` then opens a new connection, also when it waited for a `close()` still in progress.
   Subscriptions do not carry over to the new connection: subscribe again.
 - `call(..., close_on_timeout=False)` keeps the connection when that call times out: only it raises

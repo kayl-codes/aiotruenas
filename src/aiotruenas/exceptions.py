@@ -18,6 +18,7 @@ __all__ = [
     "TrueNASUnsupportedTlsVersionError",
     "TrueNASWebSocketUnsupportedError",
     "TrueNASHostUnknownError",
+    "TrueNASTemporaryDnsError",
     "TrueNASConnectionRefusedError",
     "TrueNASProxyInterceptedError",
     "TrueNASEndpointNotFoundError",
@@ -58,6 +59,14 @@ class TrueNASWebSocketUnsupportedError(TrueNASConnectionError):
 
 class TrueNASHostUnknownError(TrueNASConnectionError):
     """DNS resolution for the configured host failed."""
+
+
+class TrueNASTemporaryDnsError(TrueNASConnectionError):
+    """DNS resolution failed temporarily (a resolver outage, ``EAI_AGAIN``).
+
+    The host name may well be valid: retry later instead of treating the
+    configuration as wrong.
+    """
 
 
 class TrueNASConnectionRefusedError(TrueNASConnectionError):
@@ -106,6 +115,19 @@ class TrueNASConnectionClosedError(TrueNASConnectionError):
     ) -> None:
         super().__init__(message)
         self.phase = phase
+
+
+class _ConnectionLostBeforeCallError(TrueNASConnectionClosedError):
+    """A call that found the socket gone after the client had been connected.
+
+    Still a :class:`TrueNASConnectionClosedError` with ``phase="call"``. Kept
+    as its own private type so that :mod:`aiotruenas.system` can tell it
+    from a real root cause (it is a symptom of a sibling call's close, like
+    the plain "not connected" error).
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, phase="call")
 
 
 class TrueNASMalformedResponseError(TrueNASError):

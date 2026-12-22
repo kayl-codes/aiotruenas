@@ -26,10 +26,21 @@ from aiotruenas.exceptions import (
     TrueNASHostUnknownError,
     TrueNASHttpSchemeError,
     TrueNASProxyInterceptedError,
+    TrueNASTemporaryDnsError,
     TrueNASUnknownError,
     TrueNASUnsupportedTlsVersionError,
     TrueNASWebSocketUnsupportedError,
 )
+
+
+def test_temporary_dns_failure_is_a_connection_error_not_an_unknown_host() -> None:
+    error = classify_connect_exception(
+        socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+    )
+    assert isinstance(error, TrueNASTemporaryDnsError)
+    assert isinstance(error, TrueNASConnectionError)
+    assert not isinstance(error, TrueNASHostUnknownError)
+    assert not isinstance(error, TrueNASUnknownError)
 
 
 class _FakeResponse:
@@ -55,6 +66,10 @@ class _FakeInvalidStatus(InvalidStatus):
         (
             socket.gaierror(socket.EAI_NONAME, "Name or service not known"),
             TrueNASHostUnknownError,
+        ),
+        (
+            socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"),
+            TrueNASTemporaryDnsError,
         ),
         (
             ConnectionRefusedError(errno.ECONNREFUSED, "refused"),

@@ -33,6 +33,7 @@ from .exceptions import (
     TrueNASConnectionError,
     TrueNASError,
     TrueNASMalformedResponseError,
+    _ConnectionLostBeforeCallError,
 )
 from .models import (
     InterfaceTraffic,
@@ -326,10 +327,14 @@ def _is_disconnect_symptom(error: TrueNASError) -> bool:
     """Return True for errors caused by a sibling call closing the socket.
 
     That is a ``phase="disconnect"`` close for an in-flight call, or the
-    plain ``TrueNASConnectionError`` ("not connected") that ``call()`` raises
-    for a call that only reached the send step after the close.
+    "not connected" error that ``call()`` raises for a call that only reached
+    the send step after the close (the plain ``TrueNASConnectionError`` for a
+    client that was never connected, or the ``_ConnectionLostBeforeCallError``
+    of a client that lost its socket).
     """
-    if type(error) is TrueNASConnectionError:
+    if type(error) is TrueNASConnectionError or isinstance(
+        error, _ConnectionLostBeforeCallError
+    ):
         return True
     return isinstance(error, TrueNASConnectionClosedError) and (
         error.phase == "disconnect"

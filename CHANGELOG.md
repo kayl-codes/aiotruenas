@@ -3,7 +3,14 @@
 All notable changes to this project are documented here. Release notes with more detail are
 published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas/releases).
 
-## [Unreleased]
+## [1.11.1] - 2026-12-22
+
+### Added
+
+- `TrueNASTemporaryDnsError`, a `TrueNASConnectionError` subclass for a DNS resolver outage
+  (`EAI_AGAIN`, a temporary failure). Such a failure used to raise `TrueNASUnknownError`; the
+  host name may well be valid, so callers can retry. It is exported from `aiotruenas` and
+  `aiotruenas.exceptions`. `EAI_NONAME` and `EAI_NODATA` still raise `TrueNASHostUnknownError`.
 
 ### Fixed
 
@@ -24,9 +31,18 @@ published on the [GitHub releases page](https://github.com/kayl-codes/aiotruenas
   line on recovery. The result is unchanged: it still resets to "no update pending".
 - `TrueNASState.get_service()` no longer raises `TypeError` for a service entry whose `service`
   field is not a string; its display name becomes `"unknown"`.
+- A call made after the connection was lost (TrueNAS closed the socket, or a call failed or timed
+  out and closed it) raises `TrueNASConnectionClosedError` with `phase="call"`, instead of the bare
+  `TrueNASConnectionError("not connected; ...")`. A client that was never connected, or that was
+  closed by `close()`, still gets the bare error. Existing `except TrueNASConnectionError` code
+  is unaffected; `aiotruenas.system` still treats the error as a symptom of a sibling call's close.
 
 ### Changed
 
+- The log line "TrueNAS websocket connection closed" is no longer a WARNING for every close: it is
+  INFO for a clean close by TrueNAS (e.g. a reboot), DEBUG when the client detached the connection
+  itself (`close()`, or a failed call or timeout that closed it). Any other close, including an
+  abrupt one without a close frame, stays a WARNING.
 - Internal typing: `mypy src` is clean (49 errors before). No behaviour change beyond the fixes above.
 
 ## [1.11.0] - 2026-12-08
