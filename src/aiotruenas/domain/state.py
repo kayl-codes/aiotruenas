@@ -1595,9 +1595,8 @@ class TrueNASState:
                 vals["running"] = vals["state"] == "RUNNING"
                 name = vals.get("name")
                 if not name or name == "unknown":
-                    name = _SERVICE_DISPLAY_NAMES.get(
-                        vals.get("service"), vals.get("service", "unknown")
-                    )
+                    service = vals.get("service", "unknown")
+                    name = _SERVICE_DISPLAY_NAMES.get(service, service)
                 vals["display_name"] = name
             return self._ds["service"]
 
@@ -1792,8 +1791,8 @@ class TrueNASState:
         product_usable = isinstance(product, str) and product.strip()
         if manufacturer_usable or product_usable:
             self._is_virtual = _is_virtual_machine(
-                manufacturer.strip() if manufacturer_usable else manufacturer,
-                product.strip() if product_usable else product,
+                manufacturer.strip() if isinstance(manufacturer, str) else manufacturer,
+                product.strip() if isinstance(product, str) else product,
             )
             self._note_fallback_outcome(
                 _KEY_DETECT_VIRTUAL, failed=False, recovered=_VIRTUAL_DETECT_RECOVERED
@@ -2306,9 +2305,8 @@ class TrueNASState:
         async with self._lock:
             raw = await self._client.call("update.status")
             status = raw.get("status") if isinstance(raw, dict) else None
-            new_version = (
-                status.get("new_version") if isinstance(status, dict) else None
-            )
+            status = status if isinstance(status, dict) else {}
+            new_version = status.get("new_version")
             if not isinstance(new_version, dict) or not new_version.get("version"):
                 self._ds["update"] = self._no_update_pending()
                 return self._ds["update"]

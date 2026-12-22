@@ -19,6 +19,13 @@ from typing import Any, TypedDict
 
 _LOGGER = getLogger(__name__)
 
+#: The mapping ``parse_api()`` and its helpers read and fill. Its shape depends
+#: on the call: a flat ``{name: value}`` dict for keyless data, or a
+#: ``{uid: {name: value}}`` dict for keyed data, whose keys are ``Hashable``
+#: (see ``TrueNASState._boot_pool_uid``). One precise ``dict`` type would
+#: reject the caller's maps, because ``dict`` is invariant in its key and value.
+NormalizedData = dict[Any, Any]
+
 
 MILLIS_TIMESTAMP_THRESHOLD: int = 100_000_000_000
 """Threshold used to distinguish second-based from millisecond-based Unix timestamps.
@@ -191,7 +198,7 @@ def _spec_default(val: Mapping[str, Any]) -> Any:
 #   parse_api
 # ---------------------------
 def parse_api(
-    data: dict[str, Any] | None = None,
+    data: NormalizedData | None = None,
     source: dict[str, Any] | list[Any] | str | None = None,
     key: str | None = None,
     key_secondary: str | None = None,
@@ -202,7 +209,7 @@ def parse_api(
     only: list[dict[str, Any]] | None = None,
     skip: list[dict[str, Any]] | None = None,
     prune: bool = True,
-) -> dict[str, Any]:
+) -> NormalizedData:
     """Get data from API.
 
     For keyed/key_search'd data, a uid present in ``data`` from a previous
@@ -269,7 +276,7 @@ def parse_api(
 #   _prune_stale_uids
 # ---------------------------
 def _prune_stale_uids(
-    data: dict[str, Any], key: str | None, key_search: str | None, seen_uids: set[str]
+    data: NormalizedData, key: str | None, key_search: str | None, seen_uids: set[str]
 ) -> None:
     """Drop keyed/key_search'd entries no longer present in the current source."""
     if not (key or key_search):
@@ -282,12 +289,12 @@ def _prune_stale_uids(
 #   _empty_source_result
 # ---------------------------
 def _empty_source_result(
-    data: dict[str, Any],
+    data: NormalizedData,
     key: str | None,
     key_search: str | None,
     vals: list[ApiValueSpec] | None,
     source_was_none: bool,
-) -> dict[str, Any]:
+) -> NormalizedData:
     """Return data for an empty/missing source.
 
     A keyless/key_search-less result always fills in defaults (non-destructive).
@@ -317,7 +324,7 @@ def _should_skip_entry(
 #   _resolve_entry_uid
 # ---------------------------
 def _resolve_entry_uid(
-    data: dict[str, Any],
+    data: NormalizedData,
     entry: dict[str, Any],
     key: str | None,
     key_secondary: str | None,
@@ -350,13 +357,13 @@ def _resolve_entry_uid(
 #   _apply_entry
 # ---------------------------
 def _apply_entry(
-    data: dict[str, Any],
+    data: NormalizedData,
     entry: dict[str, Any],
     uid: str | None,
     vals: list[ApiValueSpec] | None,
     ensure_vals: list[ApiValueSpec] | None,
     val_proc: list[list[dict[str, Any]]] | None,
-) -> dict[str, Any]:
+) -> NormalizedData:
     """Apply the vals/ensure_vals/val_proc processors to a single entry."""
     if vals:
         data = fill_vals(data, entry, uid, vals)
@@ -402,7 +409,7 @@ def get_uid(
 #   generate_keymap
 # ---------------------------
 def generate_keymap(
-    data: dict[str, Any], key_search: str | None
+    data: NormalizedData, key_search: str | None
 ) -> dict[Hashable, str] | None:
     """Generate keymap.
 
@@ -458,8 +465,8 @@ def can_skip(entry: dict[str, Any], skip: list[dict[str, Any]]) -> bool:
 #   fill_defaults
 # ---------------------------
 def fill_defaults(
-    data: dict[str, Any] | None, vals: list[ApiValueSpec] | None
-) -> dict[str, Any]:
+    data: NormalizedData | None, vals: list[ApiValueSpec] | None
+) -> NormalizedData:
     """Fill defaults if source is not present."""
     if data is None:
         data = {}
@@ -537,7 +544,7 @@ def _set_val(
 # ---------------------------
 #   _resolve_target
 # ---------------------------
-def _resolve_target(data: dict[str, Any], uid: str | None) -> dict[str, Any]:
+def _resolve_target(data: NormalizedData, uid: str | None) -> dict[str, Any]:
     """Return the dict at data[uid], (re-)creating it if missing or malformed.
 
     A caller-supplied ``data`` snapshot could hold a non-dict value for
@@ -557,11 +564,11 @@ def _resolve_target(data: dict[str, Any], uid: str | None) -> dict[str, Any]:
 #   fill_vals
 # ---------------------------
 def fill_vals(
-    data: dict[str, Any],
+    data: NormalizedData,
     entry: dict[str, Any],
     uid: str | None,
     vals: list[ApiValueSpec],
-) -> dict[str, Any]:
+) -> NormalizedData:
     """Fill all data."""
     target = _resolve_target(data, uid)
     for val in vals:
@@ -574,8 +581,8 @@ def fill_vals(
 #   fill_ensure_vals
 # ---------------------------
 def fill_ensure_vals(
-    data: dict[str, Any], uid: str | None, ensure_vals: list[ApiValueSpec]
-) -> dict[str, Any]:
+    data: NormalizedData, uid: str | None, ensure_vals: list[ApiValueSpec]
+) -> NormalizedData:
     """Add required keys which are not available in data."""
     target = _resolve_target(data, uid)
     for val in ensure_vals:
@@ -641,8 +648,8 @@ def _process_val_sub(
 #   fill_vals_proc
 # ---------------------------
 def fill_vals_proc(
-    data: dict[str, Any], uid: str | None, vals_proc: list[list[dict[str, Any]]]
-) -> dict[str, Any]:
+    data: NormalizedData, uid: str | None, vals_proc: list[list[dict[str, Any]]]
+) -> NormalizedData:
     """Add custom keys."""
     target = _resolve_target(data, uid)
 
