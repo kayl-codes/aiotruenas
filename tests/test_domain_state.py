@@ -3099,6 +3099,148 @@ async def test_get_alerts_disk_issues_true_for_title_or_klass_cross_matches() ->
         assert result["disk_issues"] is True
 
 
+def _disk_alert(
+    uuid: str, *, klass: str, title: str, level: str | None = "WARNING"
+) -> dict[str, Any]:
+    """Build one active ``alert.list`` entry; ``level=None`` leaves the key out."""
+    alert: dict[str, Any] = {
+        "uuid": uuid,
+        "klass": klass,
+        "title": title,
+        "formatted": f"{title} ({uuid})",
+        "dismissed": False,
+    }
+    if level is not None:
+        alert["level"] = level
+    return alert
+
+
+_POOL_UPGRADED = {
+    "klass": "PoolUpgraded",
+    "title": "New Feature Flags Are Available for Pool",
+}
+_POOL_NOT_HEALTHY = {"klass": "VolumeStatus", "title": "Pool Status Is Not Healthy"}
+_SMART_FAILED_SELFTEST = {"klass": "SMARTFailedSelfTest", "title": "Failed Selftest"}
+
+
+async def test_get_alerts_pool_upgraded_notice_is_no_disk_issue() -> None:
+    """kayl-codes/homeassistant-truenas#267: one NOTICE per pool after an upgrade."""
+    raw_alerts = [
+        _disk_alert("u1", level="NOTICE", **_POOL_UPGRADED),
+        _disk_alert("u2", level="NOTICE", **_POOL_UPGRADED),
+    ]
+
+    result = await _fetch_alerts(raw_alerts)
+
+    assert result["disk_issues"] is False
+    # Only the flag changes: the alert still counts everywhere else.
+    assert result["count"] == 2
+    assert result["notice"] == 2
+    assert result["levels"] == ["NOTICE", "NOTICE"]
+    assert result["highest_level"] == "NOTICE"
+    assert result["uuids"] == ["u1", "u2"]
+    assert result["messages"] == [
+        f"{_POOL_UPGRADED['title']} (u1)",
+        f"{_POOL_UPGRADED['title']} (u2)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("level", "reported_level"),
+    [
+        ("WARNING", "WARNING"),
+        ("CRITICAL", "CRITICAL"),
+        # Missing or unrecognized: the class exemption still applies, even
+        # though such a level alone would not hide a disk alert.
+        (None, "UNKNOWN"),
+        ("BOGUS", "UNKNOWN"),
+    ],
+)
+async def test_get_alerts_pool_upgraded_is_no_disk_issue_at_any_level(
+    level: str | None, reported_level: str
+) -> None:
+    """The class is exempt by name, not only through its NOTICE level."""
+    raw_alerts = [_disk_alert("u1", level=level, **_POOL_UPGRADED)]
+
+    result = await _fetch_alerts(raw_alerts)
+
+    assert result["disk_issues"] is False
+    assert result["levels"] == [reported_level]
+    assert result[reported_level.lower()] == 1
+    assert result["highest_level"] == reported_level
+
+
+@pytest.mark.parametrize("level", ["INFO", "NOTICE"])
+@pytest.mark.parametrize(
+    ("klass", "title"),
+    [
+        ("ZpoolCapacityNotice", "Pool Space Usage Is Above 85%"),
+        ("Hardware", "Disk replaced"),
+        ("Update", "SMART data refreshed"),
+    ],
+)
+async def test_get_alerts_info_and_notice_never_flag_disk_issues(
+    level: str, klass: str, title: str
+) -> None:
+    result = await _fetch_alerts(
+        [_disk_alert("u1", klass=klass, title=title, level=level)]
+    )
+
+    assert result["disk_issues"] is False
+    assert result["count"] == 1
+    assert result[level.lower()] == 1
+    assert result["levels"] == [level]
+    assert result["highest_level"] == level
+
+
+@pytest.mark.parametrize(
+    "level", ["WARNING", "ERROR", "CRITICAL", "ALERT", "EMERGENCY"]
+)
+async def test_get_alerts_degraded_pool_flags_disk_issues_from_warning_up(
+    level: str,
+) -> None:
+    result = await _fetch_alerts([_disk_alert("u1", level=level, **_POOL_NOT_HEALTHY)])
+
+    assert result["disk_issues"] is True
+    assert result["highest_level"] == level
+
+
+async def test_get_alerts_smart_failure_flags_disk_issues() -> None:
+    result = await _fetch_alerts([_disk_alert("u1", **_SMART_FAILED_SELFTEST)])
+
+    assert result["disk_issues"] is True
+
+
+@pytest.mark.parametrize("level", [None, "BOGUS", "notice", 3, ["NOTICE"]])
+async def test_get_alerts_unknown_level_still_flags_disk_issues(level: Any) -> None:
+    """An unrecognized level must not hide a possible disk problem."""
+    alert = _disk_alert("u1", level=None, **_POOL_NOT_HEALTHY)
+    if level is not None:
+        alert["level"] = level
+
+    result = await _fetch_alerts([alert])
+
+    assert result["disk_issues"] is True
+    assert result["unknown"] == 1
+    assert result["levels"] == ["UNKNOWN"]
+    assert result["highest_level"] == "UNKNOWN"
+
+
+async def test_get_alerts_pool_upgraded_next_to_real_disk_alert_flags_disk_issues() -> (
+    None
+):
+    raw_alerts = [
+        _disk_alert("u1", level="NOTICE", **_POOL_UPGRADED),
+        _disk_alert("u2", **_SMART_FAILED_SELFTEST),
+    ]
+
+    result = await _fetch_alerts(raw_alerts)
+
+    assert result["disk_issues"] is True
+    assert result["count"] == 2
+    assert result["levels"] == ["NOTICE", "WARNING"]
+
+
 async def test_get_alerts_keeps_previous_state_on_malformed_response() -> None:
     async with FakeTrueNASServer(
         valid_api_key=API_KEY,
