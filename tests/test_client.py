@@ -3707,13 +3707,16 @@ async def test_server_close_on_a_live_connection_is_logged_at_info(caplog) -> No
     assert [r.levelno for r in records] == [logging.INFO]
 
 
-async def test_going_away_close_is_logged_at_info() -> None:
+async def test_going_away_close_is_logged_at_info(caplog) -> None:
     """1001 (going away, e.g. a reboot) is a clean close too."""
     error = ConnectionClosedError(Close(1001, "reboot"), None)
     ws = cast(ClientConnection, _ClosedWebSocket(error))
-    message, cause = await _client_on(ws)._receive_message(ws)
+    with caplog.at_level(logging.DEBUG, logger="aiotruenas.client"):
+        message, cause = await _client_on(ws)._receive_message(ws)
     assert message is None
     assert cause is error
+    records = [r for r in caplog.records if "connection closed" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.INFO]
 
 
 async def test_error_on_a_detached_socket_is_logged_at_debug(caplog) -> None:
