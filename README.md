@@ -57,6 +57,10 @@ Connection and protocol failures are raised as typed exceptions (see `aiotruenas
 rather than returned as an error code/string, so callers can `except TrueNASAuthenticationError`,
 `except TrueNASConnectionError`, etc.
 
+A DNS resolver outage (a temporary failure) raises `TrueNASTemporaryDnsError`, a
+`TrueNASConnectionError` subclass, so the caller can retry; a host name that does not resolve raises
+`TrueNASHostUnknownError`.
+
 ### Login
 
 Pass the TrueNAS user that owns the API key as `username` to log in with `auth.login_ex`
@@ -203,6 +207,10 @@ count then stays at its last value (or the initial `0`) and `"smb"` stays in `st
 `new_version` has the wrong shape, resets it to "no update pending" (like a reply without a new
 version) and logs one WARNING per outage, so `"update"` is not in `stale_endpoints`; a recovered
 reply is logged at DEBUG.
+`get_alerts()` sets `disk_issues` with a substring match on the alert's class and title
+(`disk`, `pool`, `smart`). Alerts of level `INFO` or `NOTICE`, and the `PoolUpgraded` class
+at any level, never set it; an alert with a missing or unknown level still does. `count`,
+`messages` and the level fields include these alerts.
 `get_systemstats()` enriches that same flat `ds["system_info"]` dict (CPU/load/memory/ARC-size)
 and, as a side effect, `ds["interface"][id]["rx"/"tx"]` (interface throughput) rather than
 returning its own endpoint. Its underlying netdata graph queries are best-effort: a failed graph
